@@ -1,9 +1,15 @@
 /** @fileoverview Native DuckDB integration coverage for capability and source-lineage contracts. */
 
+import {
+  CanvasRegistry,
+  DataCanvas,
+  DEFAULT_CANVAS_REGISTRY_OPTIONS,
+  DuckdbProvider,
+} from '@cyanheads/mcp-ts-core/canvas';
 import { databaseError, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CANVAS_POINTER } from '@/services/dataframe/canvas-service.js';
+import { CANVAS_POINTER, CanvasService } from '@/services/dataframe/canvas-service.js';
 import { fixture, output } from './canvas-fixtures.js';
 
 let f: ReturnType<typeof fixture>;
@@ -111,7 +117,7 @@ describe('real canvas service', () => {
         const instance = await f.canvas.acquire(h.canvas_id, f.ctx);
         await instance.registerTable(h.table_name, [{ replacement: 1 }], {
           schema: [{ name: 'replacement', type: 'INTEGER', nullable: false }],
-          ttlMs: 3600000,
+          ttlMs: 10800000,
         });
       } else if (change === 'lineage') {
         source.provenance.consistency = 'changed source revision';
@@ -134,7 +140,7 @@ describe('real canvas service', () => {
     const first = await f.service.stageRelations({}, source(0, null), [relation], f.ctx);
     vi.setSystemTime(now + 600000);
     await f.service.stageRelations({ canvas_id: first.canvas_id }, source(1, 1), [relation], f.ctx);
-    vi.setSystemTime(now + 3600001);
+    vi.setSystemTime(now + 10800001);
     await f.registry.sweep();
     expect(
       await f.service.describe({ canvas_id: first.canvas_id, limit: 100 }, f.ctx),
@@ -506,7 +512,9 @@ describe('real canvas service', () => {
     expect(page).toMatchObject({ returned: 1, has_more: false });
   });
 
-  it('reserves simultaneous mint slots atomically and frees expired capacity', async () => {
+  it('admits canvases up to the framework tenant cap and frees idle ones after the canvas TTL', async () => {
+    await f.canvas.shutdown(f.ctx);
+    f = fixture(8);
     const results = await Promise.allSettled(Array.from({ length: 9 }, stage));
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(8);
     expect(results.filter((r) => r.status === 'rejected')).toEqual([
@@ -517,8 +525,64 @@ describe('real canvas service', () => {
       }),
     ]);
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(Date.now() + 3600001);
+    vi.setSystemTime(Date.now() + 10800001);
+    await f.registry.sweep();
     expect(await stage()).toMatchObject({ row_count: 2 });
+  });
+
+  it('holds no server-side canvas count of its own', async () => {
+    const handles = await Promise.all(Array.from({ length: 12 }, stage));
+    expect(new Set(handles.map((h) => h.canvas_id)).size).toBe(12);
+  });
+
+  it('stages >8 canvases under framework defaults and expires tables at 3h while canvases stay live until 24h idle', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const now = Date.now();
+    const provider = new DuckdbProvider({
+      memoryLimitMb: 512,
+      exportRootPath: '/tmp/epa-drinking-water-test-canvas',
+      defaultRowLimit: 25000,
+      schemaSniffRows: 100,
+    });
+    const registry = new CanvasRegistry(
+      provider,
+      { ...DEFAULT_CANVAS_REGISTRY_OPTIONS, sweeperIntervalMs: 0 },
+      () => Date.now(),
+    );
+    const canvas = new DataCanvas(provider, registry);
+    const service = new CanvasService(canvas, 25000);
+    const ctx = createMockContext();
+    try {
+      const handles = await Promise.all(
+        Array.from({ length: 10 }, () => service.stageRelations({}, output(), [relation], ctx)),
+      );
+      expect(new Set(handles.map((h) => h.canvas_id)).size).toBe(10);
+      const first = handles[0];
+      const idle = handles[1];
+      if (!first || !idle) throw new Error('Expected staged handles.');
+
+      vi.setSystemTime(now + 10800001);
+      await registry.sweep();
+      expect(await service.describe({ canvas_id: first.canvas_id, limit: 10 }, ctx)).toMatchObject({
+        canvas_id: first.canvas_id,
+        items: [],
+        returned: 0,
+        totalCount: 0,
+        has_more: false,
+      });
+
+      vi.setSystemTime(now + DEFAULT_CANVAS_REGISTRY_OPTIONS.ttlMs + 1);
+      await registry.sweep();
+      await expect(
+        service.describe({ canvas_id: idle.canvas_id, limit: 10 }, ctx),
+      ).rejects.toMatchObject({ data: { reason: 'canvas_not_found' } });
+      expect(await service.describe({ canvas_id: first.canvas_id, limit: 10 }, ctx)).toMatchObject({
+        canvas_id: first.canvas_id,
+        totalCount: 0,
+      });
+    } finally {
+      await canvas.shutdown(ctx);
+    }
   });
 
   it('rolls back companion registration and retains previous successful partitions', async () => {
@@ -611,7 +675,7 @@ describe('real canvas service', () => {
       data: { reason: 'cursor_invalid' },
     });
     expect((await query(h.canvas_id, sql)).returned).toBe(2);
-    vi.setSystemTime(now + 7200001);
+    vi.setSystemTime(now + 21600001);
     await expect(query(h.canvas_id, sql)).rejects.toMatchObject({
       data: { reason: 'canvas_not_found' },
     });
@@ -672,12 +736,55 @@ describe('real canvas service', () => {
         f.ctx,
       ),
     ).rejects.toMatchObject({ data: { reason: 'canvas_capacity_exhausted' } });
-    for (let i = 0; i < 16; i++) await query(h.canvas_id, `SELECT ${i} AS value`);
-    await expect(query(h.canvas_id, 'SELECT 17 AS value')).rejects.toMatchObject({
+    for (let i = 0; i < 16; i++)
+      await query(h.canvas_id, `SELECT ${i} AS value UNION ALL SELECT ${i + 100}`, { limit: 1 });
+    await expect(
+      query(h.canvas_id, 'SELECT 17 AS value UNION ALL SELECT 117', { limit: 1 }),
+    ).rejects.toMatchObject({
       data: { reason: 'query_capacity_exhausted' },
     });
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 900001);
-    expect((await query(h.canvas_id, 'SELECT 17 AS value')).items).toEqual([{ value: 17 }]);
+    expect(
+      (await query(h.canvas_id, 'SELECT 17 AS value UNION ALL SELECT 117', { limit: 1 })).items,
+    ).toEqual([{ value: 17 }]);
+  });
+
+  it('skips query cache retention for single-page results while capping multi-page continuations', async () => {
+    const h = await stage();
+    for (let i = 0; i < 20; i++) {
+      const page = await query(h.canvas_id, `SELECT ${i} AS value`);
+      expect(page).toMatchObject({
+        items: [{ value: i }],
+        returned: 1,
+        has_more: false,
+      });
+      expect(page.next_cursor).toBeUndefined();
+    }
+    const multiSql = (i: number) => `SELECT ${i} AS value UNION ALL SELECT ${i + 100} AS value`;
+    let firstMultiCursor: string | undefined;
+    for (let i = 0; i < 16; i++) {
+      const page = await query(h.canvas_id, multiSql(i), { limit: 1 });
+      expect(page).toMatchObject({
+        items: [{ value: i }],
+        returned: 1,
+        has_more: true,
+        next_cursor: expect.any(String),
+      });
+      if (i === 0) firstMultiCursor = page.next_cursor;
+    }
+    await expect(query(h.canvas_id, multiSql(16), { limit: 1 })).rejects.toMatchObject({
+      data: { reason: 'query_capacity_exhausted' },
+    });
+    expect(await query(h.canvas_id, 'SELECT 999 AS value')).toMatchObject({
+      items: [{ value: 999 }],
+      returned: 1,
+      has_more: false,
+    });
+    expect(await query(h.canvas_id, multiSql(0), { cursor: firstMultiCursor })).toMatchObject({
+      items: [{ value: 100 }],
+      returned: 1,
+      has_more: false,
+    });
   });
 });

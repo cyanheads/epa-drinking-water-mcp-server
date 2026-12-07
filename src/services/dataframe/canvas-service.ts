@@ -31,7 +31,8 @@ import type { SourcePartition } from '@/services/sdwis/drinking-water-service.js
 /** Every capability carries executable next steps. */
 export const CANVAS_POINTER =
   'Use sdwis_dataframe_describe with this canvas_id to inspect table names and columns, then sdwis_dataframe_query with this canvas_id to analyze the staged rows.';
-const TTL_MS = 3600000;
+/** Per-table sliding TTL (`registerTable({ ttlMs })`); canvas lifetime follows `CanvasRegistry` (`CANVAS_TTL_MS`). */
+const TABLE_TTL_MS = 10800000;
 /** Only framework caller-error contracts carry public diagnostics; arbitrary engine errors do not. */
 const SQL_DIAGNOSTICS = new Map<string, readonly string[]>([
   [SQL_GATE_REASONS.invalidSql, ['binderMessage', 'statementType']],
@@ -255,10 +256,9 @@ export class CanvasService {
           canvas_id: instance.canvasId,
         });
       }
-      if (this.states.size >= 8) throw capacityExhausted();
       state = {
         tenant,
-        expiresAt: new Date(Date.now() + TTL_MS).toISOString(),
+        expiresAt: new Date(Date.now() + TABLE_TTL_MS).toISOString(),
         busy: false,
         tables: new Map(),
         queue: [],
@@ -463,7 +463,7 @@ export class CanvasService {
             created.push(name);
             await instance.registerTable(name, relation.rows, {
               schema: relation.schema,
-              ttlMs: TTL_MS,
+              ttlMs: TABLE_TTL_MS,
               signal: ctx.signal,
             });
             ctx.signal.throwIfAborted();
@@ -593,9 +593,12 @@ export class CanvasService {
   query(input: QueryInput, ctx: Context) {
     const { limit, notices } = resolveInlineLimit(input.limit, ctx);
     return this.operation(input.canvas_id, ctx, async (instance, state) => {
-      let key: string;
       let offset = 0;
-      let entry: CacheEntry;
+      let result: QueryResult;
+      let lineage: Lineage[];
+      let selection_coverage: SelectionCoverage;
+      let cacheKey: string | undefined;
+      let cacheExpires: number | undefined;
       if (input.cursor) {
         const pointer = this.readCursor(input.cursor, 'query');
         const retained = this.cache.get(pointer.entry);
@@ -610,17 +613,25 @@ export class CanvasService {
           throw validationError('Query continuation expired or selection changed.', {
             reason: 'cursor_invalid',
           });
-        key = pointer.entry;
-        entry = retained;
+        result = retained.result;
+        lineage = retained.lineage;
+        selection_coverage = retained.selection_coverage;
         offset = pointer.offset;
+        cacheKey = pointer.entry;
+        cacheExpires = retained.expires;
       } else {
-        const result = await this.executeQuery(instance, input.sql, ctx.signal);
+        result = await this.executeQuery(instance, input.sql, ctx.signal);
         ctx.signal.throwIfAborted();
-        const selection_coverage = this.coverage(state);
+        lineage = [...state.tables.values()];
+        selection_coverage = this.coverage(state);
+      }
+      const page = result.rows.slice(offset, offset + limit);
+      const hasMore = offset + page.length < result.rows.length;
+      if (!input.cursor && hasMore) {
         const bytes = new TextEncoder().encode(
           JSON.stringify({
             result,
-            lineage: [...state.tables.values()],
+            lineage,
             selection_coverage,
             sql: input.sql,
           }),
@@ -635,55 +646,50 @@ export class CanvasService {
             reason: 'query_capacity_exhausted',
             retryable: true,
           });
-        key = randomBytes(18).toString('base64url');
-        entry = {
+        cacheKey = randomBytes(18).toString('base64url');
+        cacheExpires = Date.now() + 900000;
+        this.cache.set(cacheKey, {
           canvas: input.canvas_id,
           tenant: state.tenant,
           sql: input.sql,
           result,
-          lineage: [...state.tables.values()],
+          lineage,
           selection_coverage,
-          expires: Date.now() + 900000,
+          expires: cacheExpires,
           bytes,
-        };
-        this.cache.set(key, entry);
+        });
       }
-      const page = entry.result.rows.slice(offset, offset + limit);
-      const hasMore = offset + page.length < entry.result.rows.length;
       const output: SqlOutput = {
-        selection_coverage: entry.selection_coverage,
+        selection_coverage,
         canvas_id: instance.canvasId,
         pointer: CANVAS_POINTER,
-        columns: entry.result.columns,
+        columns: result.columns,
         items: page,
         returned: page.length,
-        row_count: entry.result.rowCount,
-        truncated: entry.result.truncated ?? false,
-        source_complete: entry.lineage.every((lineage) => lineage.source_complete),
+        row_count: result.rowCount,
+        truncated: result.truncated ?? false,
+        source_complete: lineage.every((entry) => entry.source_complete),
         provenance: [
           ...new Map(
-            entry.lineage.map((lineage) => [
-              JSON.stringify(lineage.provenance),
-              lineage.provenance,
-            ]),
+            lineage.map((entry) => [JSON.stringify(entry.provenance), entry.provenance]),
           ).values(),
         ],
         has_more: hasMore,
         notices: [
           'Source completeness conservatively includes every live source partition in this canvas, including partitions not referenced by this SQL.',
-          ...(entry.result.truncated
+          ...(result.truncated
             ? [
                 `The framework retained only ${this.rowLimit} query rows; narrow SQL to retrieve omitted rows.`,
               ]
             : []),
           ...notices,
         ],
-        ...(hasMore
+        ...(hasMore && cacheKey !== undefined && cacheExpires !== undefined
           ? {
               next_cursor: this.mintCursor({
                 kind: 'query',
-                expires: entry.expires,
-                entry: key,
+                expires: cacheExpires,
+                entry: cacheKey,
                 offset: offset + page.length,
               }),
             }

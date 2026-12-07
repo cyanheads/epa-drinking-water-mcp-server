@@ -286,7 +286,7 @@ describe('dataframe tool contracts', () => {
       }),
     );
     expect((current.items as { expires_at: string }[])[0]?.expires_at).toBe(
-      new Date(now + 3610000).toISOString(),
+      new Date(now + 10810000).toISOString(),
     );
     const second = success(
       await runToolContract(dataframeDescribeTool, {

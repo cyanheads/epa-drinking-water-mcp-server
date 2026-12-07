@@ -4,8 +4,8 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import type { SourceOutput } from '@/domain/source-output.js';
 import { CanvasService } from '@/services/dataframe/canvas-service.js';
 
-/** Build a real engine with no background sweeper or persistent user storage. */
-export function fixture() {
+/** Build a real engine on the hosted 3h canvas TTL, with no background sweeper or persistent user storage. */
+export function fixture(maxCanvasesPerTenant = 100) {
   const provider = new DuckdbProvider({
     memoryLimitMb: 512,
     exportRootPath: '/tmp/epa-drinking-water-test-canvas',
@@ -15,9 +15,9 @@ export function fixture() {
   const registry = new CanvasRegistry(
     provider,
     {
-      ttlMs: 3600000,
-      absoluteCapMs: 7200000,
-      maxCanvasesPerTenant: 100,
+      ttlMs: 10800000,
+      absoluteCapMs: 21600000,
+      maxCanvasesPerTenant,
       sweeperIntervalMs: 0,
     },
     () => Date.now(),
