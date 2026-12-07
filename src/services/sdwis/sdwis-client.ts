@@ -18,6 +18,7 @@ const operators = [
   'beginsWith',
   'greaterThan',
   'greaterThanEqual',
+  'lessThanEqual',
   'in',
 ] as const;
 const operatorSet = new Set<string>(operators);
@@ -162,6 +163,8 @@ function matches(row: PublicRow, predicate: Predicate): boolean {
       return typeof actual === 'number' ? actual > Number(expected) : value > expected;
     case 'greaterThanEqual':
       return typeof actual === 'number' ? actual >= Number(expected) : value >= expected;
+    case 'lessThanEqual':
+      return typeof actual === 'number' ? actual <= Number(expected) : value <= expected;
   }
 }
 /** Match complete literal selectors independently of any reduced upstream predicate. */

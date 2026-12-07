@@ -6,14 +6,21 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { resolveContaminant } from '@/domain/reference.js';
-import { dateFields, geographyFields, optionalText, pagingFields } from '@/domain/source-inputs.js';
+import {
+  dateFields,
+  geographyFields,
+  hasSystemFilter,
+  optionalText,
+  pagingFields,
+  systemFilterFields,
+} from '@/domain/source-inputs.js';
 import { formatSource, sourceOutputShape } from '@/domain/source-output.js';
 import { produceSource } from '@/services/sdwis/drinking-water-service.js';
 
 /** Retrieve the selected published violation rows or stage a bounded partition. */
 export const getViolationsTool = tool('sdwis_get_violations', {
   description:
-    'Retrieve reported historical SDWA violations for a PWSID or reported legal-entity state, optionally narrowed by county, contaminant, category or compliance flags. Dates mean inclusive compliance-period overlap, not sampling dates; either known endpoint can establish overlap, while indeterminate overlap is excluded and reported. Monitoring/reporting violations may have no measured concentration. Missing records do not establish current compliance or water safety. Set stage true to acquire a bounded analytical partition, retaining every continuation before drawing complete conclusions.',
+    'Retrieve reported historical SDWA violations for a PWSID or reported legal-entity state, optionally narrowed by county, state-mode system filters (system_type, population_min, population_max, source, school_or_daycare; all activities included), contaminant, category or compliance flags. Dates mean inclusive compliance-period overlap, not sampling dates; either known endpoint can establish overlap, while indeterminate overlap is excluded and reported. Monitoring/reporting violations may have no measured concentration. Missing records do not establish current compliance or water safety. Set stage true to acquire a bounded analytical partition, retaining every continuation before drawing complete conclusions.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -22,6 +29,7 @@ export const getViolationsTool = tool('sdwis_get_violations', {
   },
   input: z.object({
     ...geographyFields,
+    ...systemFilterFields('State mode only'),
     ...dateFields,
     ...pagingFields,
     contaminant: optionalText(
@@ -42,7 +50,7 @@ export const getViolationsTool = tool('sdwis_get_violations', {
       .default(false)
       .describe('Acquire and stage a bounded source partition; requires enabled DataCanvas.'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'Existing explicit canvas capability; accepted only with stage true.',
+      'Canvas from an earlier staged result to add this partition to, including its continuation pages; requires stage true. Omitting it starts a new canvas.',
     ),
     stage_max_rows: z
       .number()
@@ -116,7 +124,7 @@ export const getViolationsTool = tool('sdwis_get_violations', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
+      when: 'The EPA endpoint returned HTTP 408 or source work exceeded the 45-second budget.',
       recovery: 'Retry the source tool with narrower selectors or try again later.',
     },
     {
@@ -160,7 +168,18 @@ export const getViolationsTool = tool('sdwis_get_violations', {
     },
   ],
   handler(input, ctx) {
+    if (hasSystemFilter(input) && (!input.state || input.pwsid))
+      throw ctx.fail(
+        'invalid_selector',
+        'system_type, population_min, population_max, source and school_or_daycare apply only to state mode (provide state without pwsid).',
+      );
     if (!input.pwsid && !input.state) throw ctx.fail('invalid_selector', 'Provide pwsid or state.');
+    if (
+      input.population_min !== undefined &&
+      input.population_max !== undefined &&
+      input.population_min > input.population_max
+    )
+      throw ctx.fail('invalid_selector', 'population_min must not exceed population_max.');
     const contaminant = resolveContaminant(input.contaminant, 'violations');
     return produceSource(
       'sdwis_get_violations',

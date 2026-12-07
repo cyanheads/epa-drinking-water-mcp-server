@@ -2,7 +2,7 @@
  * @fileoverview Awaited, leased UCMR revision lifecycle with shared cancellable acquisition.
  * @module services/ucmr5/ucmr5-service
  */
-import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { discardEpaBody, epaHttpError } from '@/services/epa-http-error.js';
 import type { Ucmr5Occurrence } from '../../domain/ucmr5-schemas.js';
@@ -31,33 +31,43 @@ function isTransportFailure(cause: unknown): boolean {
 }
 
 /** Shared by the revalidation HEAD and the archive download. */
-function retryArchive<T>(
+async function retryArchive<T>(
   read: (signal: AbortSignal) => Promise<T>,
   deadlineMs: number,
   signal: AbortSignal,
 ): Promise<T> {
-  return withRetry(
-    async ({ signal: attemptSignal }) => {
-      try {
-        return await read(attemptSignal);
-      } catch (cause) {
-        if (attemptSignal.aborted || !isTransportFailure(cause)) throw cause;
-        throw serviceUnavailable(
-          'EPA UCMR transport failed.',
-          { reason: 'upstream_unavailable', retryable: true },
-          { cause },
-        );
-      }
-    },
-    {
-      maxRetries: 2,
-      baseDelayMs: 1000,
-      maxDelayMs: 5000,
-      isTransient: (error) => error instanceof McpError && error.data?.retryable === true,
-      deadlineMs,
-      signal,
-    },
-  );
+  try {
+    return await withRetry(
+      async ({ signal: attemptSignal }) => {
+        try {
+          return await read(attemptSignal);
+        } catch (cause) {
+          if (attemptSignal.aborted || !isTransportFailure(cause)) throw cause;
+          throw serviceUnavailable(
+            'EPA UCMR transport failed.',
+            { reason: 'upstream_unavailable', retryable: true },
+            { cause },
+          );
+        }
+      },
+      {
+        maxRetries: 2,
+        baseDelayMs: 1000,
+        maxDelayMs: 5000,
+        isTransient: (error) => error instanceof McpError && error.data?.retryable === true,
+        deadlineMs,
+        signal,
+      },
+    );
+  } catch (cause) {
+    if (cause instanceof McpError && cause.data?.reason === 'retry_deadline_exceeded')
+      throw timeout(
+        'EPA UCMR request exceeded its deadline.',
+        { reason: 'upstream_timeout', retryable: true },
+        { cause },
+      );
+    throw cause;
+  }
 }
 
 function waitFor<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -99,6 +109,7 @@ export interface Ucmr5Lease {
 interface ActiveLoad {
   controller: AbortController;
   promise: Promise<void>;
+  timeoutReason: DOMException;
   waiters: number;
 }
 
@@ -124,14 +135,17 @@ export class Ucmr5Service {
     if (!this.index || Date.now() - this.checkedAt >= FRESH_MS || this.loading) {
       if (!this.loading) {
         const controller = new AbortController();
-        const timer = setTimeout(
-          () =>
-            controller.abort(
-              new DOMException('UCMR archive acquisition exceeded 180 seconds.', 'TimeoutError'),
-            ),
-          LOAD_MS,
+        const timeoutReason = new DOMException(
+          'UCMR archive acquisition exceeded 180 seconds.',
+          'TimeoutError',
         );
-        const load: ActiveLoad = { controller, waiters: 0, promise: Promise.resolve() };
+        const timer = setTimeout(() => controller.abort(timeoutReason), LOAD_MS);
+        const load: ActiveLoad = {
+          controller,
+          timeoutReason,
+          waiters: 0,
+          promise: Promise.resolve(),
+        };
         this.loading = load;
         load.promise = this.refresh(controller.signal).finally(() => {
           clearTimeout(timer);
@@ -153,6 +167,15 @@ export class Ucmr5Service {
             'UCMR acquisition continues for another active caller; retry with a longer client timeout.',
             { reason: 'dataset_loading', retryable: true },
           );
+        if (
+          !signal.aborted &&
+          load.controller.signal.aborted &&
+          load.controller.signal.reason === load.timeoutReason
+        )
+          throw timeout('UCMR archive acquisition exceeded 180 seconds.', {
+            reason: 'upstream_timeout',
+            retryable: true,
+          });
         throw cause;
       } finally {
         load.waiters--;

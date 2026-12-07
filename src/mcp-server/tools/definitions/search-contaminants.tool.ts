@@ -6,14 +6,21 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { resolveContaminant } from '@/domain/reference.js';
-import { dateFields, geographyFields, optionalText, pagingFields } from '@/domain/source-inputs.js';
+import {
+  dateFields,
+  geographyFields,
+  hasSystemFilter,
+  optionalText,
+  pagingFields,
+  systemFilterFields,
+} from '@/domain/source-inputs.js';
 import { formatSource, sourceOutputShape } from '@/domain/source-output.js';
 import { produceSource, produceUcmr } from '@/services/sdwis/drinking-water-service.js';
 
 /** Retrieve one explicitly selected contaminant evidence dataset. */
 export const searchContaminantsTool = tool('sdwis_search_contaminants', {
   description:
-    'Retrieve SDWIS violations, Lead and Copper Rule summaries or UCMR 5 occurrence measurements by explicitly choosing dataset. Lead/arsenic/nitrate/TTHM aliases in violations resolve to SDWIS codes; LCR lead/copper resolve to PB90/CU90 summaries, which are not individual household samples. UCMR PFAS covers 29 analytes and lithium is separate; censored values remain unknown below reporting limits. ZIP and detected_only apply only to UCMR. Dates select compliance periods, LCR sample periods or UCMR collection dates respectively. Stage analytical partitions only when DataCanvas is enabled and retain all continuations.',
+    'Retrieve SDWIS violations, Lead and Copper Rule summaries or UCMR 5 occurrence measurements by explicitly choosing dataset. Lead/arsenic/nitrate/TTHM aliases in violations resolve to SDWIS codes; LCR lead/copper resolve to PB90/CU90 summaries, which are not individual household samples. UCMR PFAS covers 29 analytes and lithium is separate; censored values remain unknown below reporting limits. System filters (system_type, population_min, population_max, source, school_or_daycare) apply only to dataset violations in state mode (state without pwsid, all activities included); ZIP and detected_only apply only to UCMR. Dates select compliance periods, LCR sample periods or UCMR collection dates respectively. Stage analytical partitions only when DataCanvas is enabled and retain all continuations.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -27,6 +34,7 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
         'Evidence source: violations for SDWA violations, lcr for lead/copper summaries, ucmr5 for occurrence measurements; provide pwsid or state, or zip alone for ucmr5.',
       ),
     ...geographyFields,
+    ...systemFilterFields('Violations state mode only'),
     ...dateFields,
     ...pagingFields,
     zip: optionalText(
@@ -46,7 +54,7 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
       .default(false)
       .describe('Stage a bounded analytical partition with enabled DataCanvas.'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'Explicit canvas capability; requires stage true.',
+      'Canvas from an earlier staged result to add this partition to, including its continuation pages; requires stage true. Omitting it starts a new canvas.',
     ),
     stage_max_rows: z
       .number()
@@ -80,7 +88,7 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Required scope missing or a selector belongs to a different dataset.',
+      when: 'Required scope missing or selectors are incompatible with the dataset or mode.',
       recovery:
         'Use sdwis_list_reference to check identifiers and dataset-specific selectors, then retry the source tool.',
     },
@@ -120,7 +128,7 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
+      when: 'The EPA endpoint returned HTTP 408, source work exceeded the 45-second budget, or UCMR archive acquisition exceeded the 180-second ceiling.',
       recovery: 'Retry the source tool with narrower selectors or try again later.',
     },
     {
@@ -187,6 +195,24 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
       throw ctx.fail('invalid_selector', 'canvas_id requires stage true.');
     if (input.dataset !== 'ucmr5' && (input.zip !== undefined || input.detected_only !== undefined))
       throw ctx.fail('invalid_selector', 'zip and detected_only belong to dataset ucmr5 only.');
+    if (hasSystemFilter(input)) {
+      if (input.dataset !== 'violations')
+        throw ctx.fail(
+          'invalid_selector',
+          'system_type, population_min, population_max, source and school_or_daycare belong to dataset violations in state mode only.',
+        );
+      if (!input.state || input.pwsid)
+        throw ctx.fail(
+          'invalid_selector',
+          'system_type, population_min, population_max, source and school_or_daycare apply only to state mode (provide state without pwsid).',
+        );
+    }
+    if (
+      input.population_min !== undefined &&
+      input.population_max !== undefined &&
+      input.population_min > input.population_max
+    )
+      throw ctx.fail('invalid_selector', 'population_min must not exceed population_max.');
     if (input.zip && !/^\d{5}$/.test(input.zip))
       throw ctx.fail('invalid_selector', 'ZIP must contain exactly five digits.');
     if (input.dataset === 'ucmr5') return produceUcmr({ ...input, dataset: 'ucmr5' }, ctx);

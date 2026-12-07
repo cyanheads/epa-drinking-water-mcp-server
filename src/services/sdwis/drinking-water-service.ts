@@ -8,13 +8,16 @@ import { z } from '@cyanheads/mcp-ts-core';
 import {
   configurationError,
   conflict,
+  McpError,
   rateLimited,
   serviceUnavailable,
+  timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { resolveInlineLimit } from '@/domain/inline-limit.js';
+import type { BundledReference, BundledReferenceProvenance } from '@/domain/reference.js';
 import { type PublicRow, sortColumns, type Table } from '@/domain/sdwis-contracts.js';
-import { normalizeSelectors, selectionFilters } from '@/domain/source-inputs.js';
+import { normalizeSelectors, selectionFilters, systemFilterKeys } from '@/domain/source-inputs.js';
 import type { SourceOutput } from '@/domain/source-output.js';
 import {
   matchesPredicates,
@@ -96,11 +99,14 @@ const caveat =
   'SDWIS is a quarterly publication of reported records; missing or resolved historical records do not establish current compliance or water safety.';
 const key = randomBytes(32);
 const JOB_TTL_MS = 900000;
-const WORK_BUDGET_MS = 45000;
-/** Reserve time to serialize a resumable checkpoint after an awaited membership read stops. */
-const MEMBERSHIP_CHECKPOINT_RESERVE_MS = 5000;
+/** Shared per-call source work budget across membership, companion, fact, and staging operations. */
+export const WORK_BUDGET_MS = 45000;
+/** Reserve time to serialize a resumable checkpoint or stage rows after an awaited read stops. */
+const CHECKPOINT_RESERVE_MS = 5000;
 /** Leave time for registration when a staged empty result needs optional diagnostics. */
 const EMPTY_STAGE_RESERVE_MS = 5000;
+const FINISHED_REPLAY_MAX_ENTRIES = 100;
+const FINISHED_REPLAY_MAX_BYTES = 16 * 1024 * 1024;
 const PAGE_SIZE = 1000;
 /** PWSIDs per `pwsid in (...)` fact query. */
 const BATCH_SIZE = 50;
@@ -108,11 +114,21 @@ const BATCH_SIZE = 50;
 const CONFIRM_BATCH_SIZE = 200;
 const MEMBERSHIP_TTL_MS = 3600000;
 const MEMBERSHIP_CACHE_SIZE = 32;
+interface FinishedReplay {
+  bytes: number;
+  fingerprint: string;
+  result: SourceOutput;
+  step: number;
+  table: Table;
+  tool: string;
+  touched: number;
+}
 interface Job {
   associationOffset: number;
   associations: Set<string>;
   associationsComplete: boolean;
   batch: number;
+  bundledProvenance?: BundledReferenceProvenance;
   confirmIds: string[];
   deliveredRows: number;
   filters: Record<string, unknown>;
@@ -140,7 +156,108 @@ interface Job {
   touched: number;
 }
 const jobs = new Map<string, Job>();
+const finishedReplays = new Map<string, FinishedReplay>();
+let finishedReplayBytes = 0;
 const completedMemberships = new Map<string, { ids: string[]; retrievedAtMs: number }>();
+
+function isDeadlineAbort(error: unknown, deadlineSignal: AbortSignal): boolean {
+  return (
+    deadlineSignal.aborted &&
+    (error === deadlineSignal.reason ||
+      (!(error instanceof McpError) &&
+        error instanceof Error &&
+        (error.name === 'AbortError' || error.name === 'TimeoutError')))
+  );
+}
+/** Run an operation under a shared deadline without wrapping or masking caller cancellation. */
+async function tryBeforeDeadline<T>(
+  deadlineMs: number,
+  callerSignal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>,
+  native = false,
+): Promise<{ value: T; expired: false } | { expired: true }> {
+  callerSignal.throwIfAborted();
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) return { expired: true };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let deadlineSignal: AbortSignal;
+  if (native) {
+    deadlineSignal = AbortSignal.timeout(remaining);
+  } else {
+    const controller = new AbortController();
+    const reason = new DOMException('Work budget deadline reached.', 'TimeoutError');
+    timer = setTimeout(() => controller.abort(reason), remaining);
+    deadlineSignal = controller.signal;
+  }
+  const combined = AbortSignal.any([callerSignal, deadlineSignal]);
+  try {
+    const value = await run(combined);
+    // An upstream ignoring abort must not commit work after the deadline.
+    callerSignal.throwIfAborted();
+    if (deadlineSignal.aborted) return { expired: true };
+    return { value, expired: false };
+  } catch (error) {
+    callerSignal.throwIfAborted();
+    if (isDeadlineAbort(error, deadlineSignal)) return { expired: true };
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Run an operation under a shared deadline, classifying server-side expiry as upstream_timeout. */
+export async function runWithDeadline<T>(
+  deadlineMs: number,
+  callerSignal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>,
+  message = 'EPA source work exceeded the 45-second budget.',
+): Promise<T> {
+  const outcome = await tryBeforeDeadline(deadlineMs, callerSignal, run);
+  if (outcome.expired) throw timeout(message, { reason: 'upstream_timeout', retryable: true });
+  return outcome.value;
+}
+/** Run a local native/macrotask operation under a shared deadline without wrapping caller cancellation. */
+export async function runWithNativeDeadline<T>(
+  deadlineMs: number,
+  callerSignal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>,
+  message = 'EPA source work exceeded the 45-second budget.',
+): Promise<T> {
+  const outcome = await tryBeforeDeadline(deadlineMs, callerSignal, run, true);
+  if (outcome.expired) throw timeout(message, { reason: 'upstream_timeout', retryable: true });
+  return outcome.value;
+}
+function sweepFinishedReplays(now: number): void {
+  for (const [id, entry] of finishedReplays) {
+    if (now - entry.touched > JOB_TTL_MS) {
+      finishedReplays.delete(id);
+      finishedReplayBytes -= entry.bytes;
+    }
+  }
+}
+function rememberFinishedReplay(id: string, entry: Omit<FinishedReplay, 'bytes'>): void {
+  const now = entry.touched;
+  sweepFinishedReplays(now);
+  const existing = finishedReplays.get(id);
+  if (existing) {
+    finishedReplays.delete(id);
+    finishedReplayBytes -= existing.bytes;
+  }
+  const cloned = structuredClone(entry.result);
+  const bytes = new TextEncoder().encode(JSON.stringify(cloned)).byteLength;
+  if (bytes > FINISHED_REPLAY_MAX_BYTES) return;
+  while (
+    finishedReplays.size >= FINISHED_REPLAY_MAX_ENTRIES ||
+    finishedReplayBytes + bytes > FINISHED_REPLAY_MAX_BYTES
+  ) {
+    const oldest = finishedReplays.keys().next();
+    if (oldest.done) break;
+    const evicted = finishedReplays.get(oldest.value);
+    finishedReplays.delete(oldest.value);
+    if (evicted) finishedReplayBytes -= evicted.bytes;
+  }
+  finishedReplays.set(id, { ...entry, result: cloned, bytes });
+  finishedReplayBytes += bytes;
+}
 const tokenSchema = z.object({
   job: z.string(),
   step: z.number().int(),
@@ -233,7 +350,11 @@ function getJob(
     table !== 'ref_code_value';
   const scope =
     membership && typeof filters.state === 'string'
-      ? JSON.stringify([filters.state, filters.county])
+      ? JSON.stringify([
+          filters.state,
+          filters.county,
+          ...systemFilterKeys.map((filterKey) => filters[filterKey]),
+        ])
       : undefined;
   const pwsid = typeof filters.pwsid === 'string' ? filters.pwsid : undefined;
   const cached = scope ? completedMemberships.get(scope) : undefined;
@@ -308,6 +429,7 @@ function inventoryPredicates(filters: Record<string, unknown>): Predicate[] {
     ...predicate('state_code', filters.state),
     ...predicate('pws_name', filters.name_contains, 'contains'),
     ...predicate('population_served_count', filters.population_min, 'greaterThanEqual'),
+    ...predicate('population_served_count', filters.population_max, 'lessThanEqual'),
     ...predicate('primary_source_code', filters.source),
     ...predicate('pws_type_code', filters.system_type),
     ...predicate('primacy_agency_code', filters.primacy_agency),
@@ -429,56 +551,46 @@ function retain(job: Job, table: Table, page: SourcePage): void {
 async function advance(
   job: Job,
   target: number,
-  signal: AbortSignal,
+  callerSignal: AbortSignal,
+  workDeadline: number,
   membershipOnly = false,
 ): Promise<{ examined: number; unknown: number }> {
   let pages = 0;
+  let committedPages = 0;
+  let timedOut = false;
   let examined = 0;
   let unknown = 0;
-  const workDeadline = Date.now() + WORK_BUDGET_MS;
-  const membershipDeadline = workDeadline - MEMBERSHIP_CHECKPOINT_RESERVE_MS;
+  const checkpointDeadline = workDeadline - CHECKPOINT_RESERVE_MS;
   const usesIdBatches =
     job.table !== 'ref_code_value' && (job.table !== 'water_system' || job.filters.seller_pwsid);
   let readMembership = false;
-  /** Read and retain one membership or companion page. */
+  /** Read and retain one membership or companion page before the checkpoint reserve. */
   const read = async (table: Table, predicates: Predicate[], offset: number) => {
-    const membership = outputPhase(job) === 'membership';
-    const checkpoint = new AbortController();
-    const timer = membership
-      ? setTimeout(
-          () =>
-            checkpoint.abort(new DOMException('Membership checkpoint reached.', 'TimeoutError')),
-          Math.max(0, membershipDeadline - Date.now()),
-        )
-      : undefined;
-    try {
-      const pageSignal = membership ? AbortSignal.any([signal, checkpoint.signal]) : signal;
-      const page = await readPage(
-        table,
-        pushdownPredicates(predicates),
-        offset,
-        PAGE_SIZE,
-        pageSignal,
-      );
-      // An upstream ignoring abort must not commit a page after the checkpoint.
-      pageSignal.throwIfAborted();
-      pages++;
-      retain(job, table, page);
-      return page;
-    } catch (error) {
-      signal.throwIfAborted();
-      if (checkpoint.signal.aborted && error === checkpoint.signal.reason) return;
-      throw error;
-    } finally {
-      clearTimeout(timer);
+    const outcome = await tryBeforeDeadline(checkpointDeadline, callerSignal, (pageSignal) =>
+      readPage(table, pushdownPredicates(predicates), offset, PAGE_SIZE, pageSignal),
+    );
+    if (outcome.expired) {
+      timedOut = true;
+      return;
     }
+    pages++;
+    committedPages++;
+    retain(job, table, outcome.value);
+    return outcome.value;
   };
   while (pages < 17 && job.pending.length < target && job.phase !== 'done') {
-    signal.throwIfAborted();
-    if (outputPhase(job) === 'membership' && Date.now() >= membershipDeadline) break;
+    callerSignal.throwIfAborted();
+    if (usesIdBatches && job.phase === 'facts' && job.batch * BATCH_SIZE >= job.ids.length) {
+      job.phase = 'done';
+      break;
+    }
     if (membershipOnly && job.phase === 'facts') break;
     // Do not begin fact I/O with less than one normal request window after a slow membership walk.
     if (readMembership && job.phase === 'facts' && workDeadline - Date.now() < 15000) break;
+    if (Date.now() >= checkpointDeadline) {
+      timedOut = true;
+      break;
+    }
     if (job.phase === 'inventory') {
       const predicates = inventoryPredicates(job.filters);
       const page = await read('water_system', predicates, job.offset);
@@ -554,19 +666,17 @@ async function advance(
       );
       const predicates = [
         { column: 'pwsid', operator: 'in', value: candidates.join(',') } satisfies Predicate,
-        ...predicate('state_code', job.filters.state),
+        ...inventoryPredicates({ ...job.filters, pwsid: undefined, pwsid_prefix: undefined }),
       ];
       const page = await read('water_system', predicates, 1);
       if (!page) break;
       readMembership = true;
-      job.ids.push(...new Set(page.rows.map((row) => String(row.pwsid))));
+      for (const row of page.rows)
+        if (matchesPredicates(row, predicates)) job.ids.push(String(row.pwsid));
+      job.ids = [...new Set(job.ids)];
       job.batch++;
       if (job.batch * CONFIRM_BATCH_SIZE >= job.confirmIds.length) finishMembership(job);
       continue;
-    }
-    if (usesIdBatches && job.batch * BATCH_SIZE >= job.ids.length) {
-      job.phase = 'done';
-      break;
     }
     if (!job.periodsComplete) {
       const page = await read('lcr_sample', [batchPredicate(job)], job.periodOffset);
@@ -593,16 +703,29 @@ async function advance(
       continue;
     }
     const predicates = factPredicates(job);
-    const page = await readPage(
-      job.table,
-      pushdownPredicates(predicates),
-      job.offset,
-      PAGE_SIZE,
-      signal,
+    const outcome = await tryBeforeDeadline(
+      checkpointDeadline,
+      callerSignal,
+      async (pageSignal) => {
+        const page = await readPage(
+          job.table,
+          pushdownPredicates(predicates),
+          job.offset,
+          PAGE_SIZE,
+          pageSignal,
+        );
+        // retain() fingerprints the rows after labels are attached; keep this order.
+        const labelPages = await enrichLabels(job.table, page.rows, pageSignal);
+        return { page, labelPages };
+      },
     );
-    pages++;
-    // retain() fingerprints the rows after labels are attached; keep this order.
-    pages += await enrichLabels(job.table, page.rows, signal);
+    if (outcome.expired) {
+      timedOut = true;
+      break;
+    }
+    const { page, labelPages } = outcome.value;
+    pages += 1 + labelPages;
+    committedPages++;
     retain(job, job.table, page);
     if (
       uniqueKeyTables.has(job.table) &&
@@ -624,12 +747,6 @@ async function advance(
         job.filters.county &&
         !job.filters.seller_pwsid &&
         !job.geographicIds.has(String(row.pwsid))
-      )
-        continue;
-      if (
-        job.filters.population_max !== undefined &&
-        (typeof row.population_served_count !== 'number' ||
-          row.population_served_count > Number(job.filters.population_max))
       )
         continue;
       if (job.table === 'lcr_sample_result') {
@@ -668,6 +785,11 @@ async function advance(
     }
     capacity();
   }
+  if (timedOut && committedPages === 0)
+    throw timeout('EPA source work exceeded the 45-second budget.', {
+      reason: 'upstream_timeout',
+      retryable: true,
+    });
   return { examined, unknown };
 }
 function outputPhase(job: Job): SourceOutput['phase'] {
@@ -678,6 +800,15 @@ function membershipReuseNotice(retrievedAt: string): string {
   return `Reused reported geographic membership retrieved at ${retrievedAt}.`;
 }
 function provenance(job: Job): SourceOutput['provenance'] {
+  if (job.bundledProvenance)
+    return {
+      source: job.bundledProvenance.source,
+      url: job.bundledProvenance.url,
+      retrieved_at: new Date().toISOString(),
+      published_release: job.bundledProvenance.published_release,
+      consistency: job.bundledProvenance.consistency,
+      caveats: [...job.bundledProvenance.caveats],
+    };
   return {
     source: 'EPA SDWIS DMAP',
     url: job.provenance?.url ?? 'https://www.epa.gov/enviro/envirofacts-data-service-api',
@@ -722,6 +853,7 @@ export async function resolveMembership(
     cursor?: string | undefined;
   },
   ctx: Context,
+  deadlineMs = Date.now() + WORK_BUDGET_MS,
 ): Promise<{
   pwsids: ReadonlySet<string>;
   source_complete: boolean;
@@ -736,17 +868,23 @@ export async function resolveMembership(
     });
   job.inFlight = true;
   try {
-    await advance(job, 1, AbortSignal.any([ctx.signal, AbortSignal.timeout(WORK_BUDGET_MS)]), true);
+    await advance(job, 1, ctx.signal, deadlineMs, true);
     job.step++;
     const complete = job.phase === 'facts' || job.phase === 'done';
+    const pwsids = new Set(complete ? job.ids : []);
+    const reuseNotice = job.reusedMembershipAt
+      ? membershipReuseNotice(job.reusedMembershipAt)
+      : undefined;
+    if (complete) jobs.delete(job.id);
     return {
-      pwsids: new Set(complete ? job.ids : []),
+      pwsids,
       source_complete: complete,
       ...(complete ? {} : { next_cursor: sign(job) }),
-      ...(job.reusedMembershipAt
-        ? { reuseNotice: membershipReuseNotice(job.reusedMembershipAt) }
-        : {}),
+      ...(reuseNotice ? { reuseNotice } : {}),
     };
+  } catch (error) {
+    if (!input.cursor) jobs.delete(job.id);
+    throw error;
   } finally {
     job.inFlight = false;
   }
@@ -757,7 +895,8 @@ export async function produceSource(
   table: Table,
   input: Record<string, unknown>,
   ctx: Context,
-  bundledRows?: PublicRow[],
+  bundled?: BundledReference,
+  deadlineMs = Date.now() + WORK_BUDGET_MS,
 ): Promise<SourceOutput> {
   const normalized = normalizeSelectors(input);
   const { limit, notices: limitNotices } = resolveInlineLimit(Number(input.limit ?? 10), ctx);
@@ -771,26 +910,42 @@ export async function produceSource(
   const cursor = typeof input.cursor === 'string' ? input.cursor : undefined;
   const requestFingerprint = JSON.stringify(
     Object.entries(normalized)
-      .filter(([name]) => name !== 'cursor')
+      .filter(([name, value]) => name !== 'cursor' && value !== undefined)
       .sort(),
   );
+  const filters = selectionFilters(normalized);
   if (cursor) {
     const parsed = token(cursor);
+    const now = Date.now();
+    sweepFinishedReplays(now);
+    const finished = finishedReplays.get(parsed.job);
+    if (
+      finished &&
+      finished.tool === tool &&
+      finished.table === table &&
+      finished.step === parsed.step &&
+      finished.fingerprint === requestFingerprint
+    ) {
+      finished.touched = now;
+      finishedReplays.delete(parsed.job);
+      finishedReplays.set(parsed.job, finished);
+      return structuredClone(finished.result);
+    }
     const previous = jobs.get(parsed.job);
     if (
       previous &&
-      Date.now() - previous.touched <= JOB_TTL_MS &&
+      now - previous.touched <= JOB_TTL_MS &&
       previous.tool === tool &&
       previous.table === table &&
       !previous.inFlight &&
       previous.replay?.step === parsed.step &&
       previous.replay.fingerprint === requestFingerprint
     ) {
-      previous.touched = Date.now();
+      previous.touched = now;
       return structuredClone(previous.replay.result);
     }
   }
-  const job = getJob(tool, table, selectionFilters(normalized), cursor);
+  const job = getJob(tool, table, filters, cursor);
   if (job.inFlight)
     throw rateLimited(
       'This source selection already has an active call; wait for it before continuing.',
@@ -798,12 +953,13 @@ export async function produceSource(
     );
   job.inFlight = true;
   try {
-    if (bundledRows && !cursor) {
-      job.pending = bundledRows.filter((row) => matchesQuery(row, input.query));
+    if (bundled && !cursor) {
+      job.bundledProvenance = bundled.provenance;
+      job.pending = bundled.rows.filter((row) => matchesQuery(row, input.query));
       job.phase = 'done';
     }
     const stageMax = Math.min(25000, Number(input.stage_max_rows ?? 5000));
-    const notices = [caveat, ...limitNotices];
+    const notices = [...(job.bundledProvenance ? [] : [caveat]), ...limitNotices];
     if (job.reusedMembershipAt) notices.push(membershipReuseNotice(job.reusedMembershipAt));
     if (job.filters.seller_pwsid)
       notices.push('Reported purchase connections include inactive facilities.');
@@ -814,9 +970,12 @@ export async function produceSource(
         'Discovery includes active systems by default; use activity all to include inactive records.',
       );
     const result = envelope(job, limit, notices);
-    const workDeadline = Date.now() + WORK_BUDGET_MS;
-    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(WORK_BUDGET_MS)]);
-    const overlapCounts = await advance(job, normalized.stage ? stageMax : limit + 1, signal);
+    const overlapCounts = await advance(
+      job,
+      normalized.stage ? stageMax : limit + 1,
+      ctx.signal,
+      deadlineMs,
+    );
     if (overlapCounts.unknown)
       notices.push(
         `Date overlap is unknown for ${overlapCounts.unknown} of ${overlapCounts.examined} source rows examined during this call; those rows were excluded. Counts do not describe unexamined source rows.`,
@@ -831,23 +990,50 @@ export async function produceSource(
       job.pending.push(...rows.filter((row) => matchesQuery(row, input.query)));
       job.referenceExtrasAdded = true;
     }
-    if (job.phase === 'done' && job.pending.length === 0 && job.deliveredRows === 0) {
-      const diagnosticSignal = normalized.stage
-        ? AbortSignal.any([
-            signal,
-            AbortSignal.timeout(Math.max(0, workDeadline - Date.now() - EMPTY_STAGE_RESERVE_MS)),
-          ])
-        : signal;
-      notices.push(
-        ...(await emptySelectorNotices(table, job.filters, diagnosticSignal, ctx.signal)),
-      );
+    if (
+      !job.bundledProvenance &&
+      job.phase === 'done' &&
+      job.pending.length === 0 &&
+      job.deliveredRows === 0
+    ) {
+      const diagnosticDeadline = normalized.stage
+        ? deadlineMs - EMPTY_STAGE_RESERVE_MS
+        : deadlineMs;
+      const diagnosticController = new AbortController();
+      const remaining = diagnosticDeadline - Date.now();
+      let diagnosticTimer: ReturnType<typeof setTimeout> | undefined;
+      if (remaining <= 0)
+        diagnosticController.abort(
+          new DOMException('Diagnostic lookup deadline reached.', 'TimeoutError'),
+        );
+      else
+        diagnosticTimer = setTimeout(
+          () =>
+            diagnosticController.abort(
+              new DOMException('Diagnostic lookup deadline reached.', 'TimeoutError'),
+            ),
+          remaining,
+        );
+      try {
+        const diagnosticSignal = AbortSignal.any([ctx.signal, diagnosticController.signal]);
+        notices.push(
+          ...(await emptySelectorNotices(table, job.filters, diagnosticSignal, ctx.signal)),
+        );
+      } finally {
+        clearTimeout(diagnosticTimer);
+      }
     }
     const staged =
-      normalized.stage && outputPhase(job) !== 'membership'
+      normalized.stage &&
+      outputPhase(job) !== 'membership' &&
+      (job.pending.length > 0 || job.phase === 'done')
         ? job.pending.slice(0, stageMax)
         : undefined;
     const candidates = (staged ?? job.pending).slice(0, limit);
-    if (candidates.length || outputPhase(job) !== 'membership')
+    if (
+      candidates.length ||
+      (outputPhase(job) !== 'membership' && (staged !== undefined || job.phase === 'done'))
+    )
       result.selection_partition = {
         selection_id: job.id,
         partition: job.partition,
@@ -868,11 +1054,14 @@ export async function produceSource(
     else delete result.next_cursor;
     result.provenance = provenance(job);
     if (staged && stageProducer) {
+      const stage = stageProducer;
       const partitionOutput = { ...result, items: staged, returned: staged.length };
       try {
-        result.dataset = await stageProducer(
-          { table, rows: staged, output: partitionOutput, input: normalized },
-          { ...ctx, signal },
+        result.dataset = await runWithNativeDeadline(deadlineMs, ctx.signal, (signal) =>
+          stage(
+            { table, rows: staged, output: partitionOutput, input: normalized },
+            { ...ctx, signal },
+          ),
         );
       } catch (error) {
         job.step--;
@@ -882,11 +1071,18 @@ export async function produceSource(
       result.source_complete = result.source_complete && result.dataset.source_complete;
       result.phase = result.has_more ? 'source' : 'preview';
     }
-    if (!result.returned && result.phase !== 'membership')
+    if (
+      !result.returned &&
+      result.phase !== 'membership' &&
+      !result.has_more &&
+      tool !== 'sdwis_get_system_profile'
+    )
       notices.push(
         tool === 'sdwis_search_water_systems'
           ? 'No discovery matches. Broaden sdwis_search_water_systems selectors.'
-          : 'No matching records. Inspect sdwis_get_system_profile and sdwis_list_reference with topic coverage; absence is not a current-compliance conclusion.',
+          : tool === 'sdwis_list_reference'
+            ? 'No matching reference entries; broaden or omit query.'
+            : 'No matching records. Inspect sdwis_get_system_profile and sdwis_list_reference with topic coverage; absence is not a current-compliance conclusion.',
       );
     if (result.has_more)
       notices.push(
@@ -896,19 +1092,33 @@ export async function produceSource(
       notices.push(
         'Retrieval is exhausted; earlier rows were delivered in previous outputs or staged partitions, so this output is not the entire selected source.',
       );
+    if (!result.has_more) {
+      if (cursor) {
+        rememberFinishedReplay(job.id, {
+          tool,
+          table,
+          step: job.step - 1,
+          fingerprint: requestFingerprint,
+          result,
+          touched: Date.now(),
+        });
+      }
+      jobs.delete(job.id);
+      return result;
+    }
     job.replay = {
       step: job.step - 1,
       fingerprint: requestFingerprint,
       result: structuredClone(result),
     };
     job.deliveredRows += staged?.length ?? result.items.length;
-    if (
-      result.selection_partition &&
-      (staged !== undefined || result.items.length || !result.has_more)
-    )
+    if (result.selection_partition && (staged !== undefined || result.items.length))
       job.partition++;
     capacity();
     return result;
+  } catch (error) {
+    if (!cursor) jobs.delete(job.id);
+    throw error;
   } finally {
     job.inFlight = false;
   }

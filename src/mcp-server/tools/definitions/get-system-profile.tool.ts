@@ -11,7 +11,11 @@ import {
   requiredPwsid,
 } from '@/domain/source-inputs.js';
 import { formatSource, rowSchema, sourceOutputShape } from '@/domain/source-output.js';
-import { produceSource } from '@/services/sdwis/drinking-water-service.js';
+import {
+  produceSource,
+  runWithDeadline,
+  WORK_BUDGET_MS,
+} from '@/services/sdwis/drinking-water-service.js';
 import { readPage } from '@/services/sdwis/sdwis-client.js';
 
 const sectionTables = {
@@ -100,7 +104,7 @@ export const getSystemProfileTool = tool('sdwis_get_system_profile', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
+      when: 'The EPA endpoint returned HTTP 408 or profile work exceeded the 45-second budget.',
       recovery: 'Retry the source tool with narrower selectors or try again later.',
     },
     {
@@ -143,36 +147,52 @@ export const getSystemProfileTool = tool('sdwis_get_system_profile', {
         },
       });
     const pwsid = String(normalizeSelectors(input).pwsid);
-    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(45000)]);
+    const deadlineMs = Date.now() + WORK_BUDGET_MS;
     const inventory =
       input.section === 'summary'
         ? undefined
-        : await readPage(
-            'water_system',
-            [{ column: 'pwsid', operator: 'equals', value: pwsid }],
-            1,
-            1,
-            signal,
+        : await runWithDeadline(
+            deadlineMs,
+            ctx.signal,
+            (signal) =>
+              readPage(
+                'water_system',
+                [{ column: 'pwsid', operator: 'equals', value: pwsid }],
+                1,
+                1,
+                signal,
+              ),
+            'EPA profile work exceeded the 45-second budget.',
           );
     const result = await produceSource(
       'sdwis_get_system_profile',
       sectionTables[input.section],
       input,
-      { ...ctx, signal },
+      ctx,
+      undefined,
+      deadlineMs,
     );
-    if (!result.items.length && !result.has_more)
+    const found =
+      input.section === 'summary' ? result.items.length > 0 : Boolean(inventory?.rows.length);
+    if (!found)
       result.notices.push(
-        'No records in this profile section; resolve inventory with sdwis_search_water_systems or request section summary.',
+        'No EPA SDWIS inventory record found for this PWSID; resolve PWSID with sdwis_search_water_systems.',
+      );
+    else if (
+      input.section !== 'summary' &&
+      !result.items.length &&
+      !result.has_more &&
+      result.source_complete
+    )
+      result.notices.push(
+        input.facility_id
+          ? `No reported facilities records matched facility_id ${JSON.stringify(input.facility_id)} for ${pwsid}.`
+          : `No reported ${input.section} records for ${pwsid}.`,
       );
     const system = input.section === 'summary' ? result.items[0] : undefined;
     return {
       ...result,
-      found:
-        input.section === 'summary'
-          ? result.items.length > 0
-          : inventory
-            ? inventory.rows.length > 0
-            : false,
+      found,
       pwsid,
       section: input.section,
       ...(system ? { system, items: [], returned: 0 } : {}),

@@ -9,6 +9,7 @@ import {
   optionalSystemId,
   optionalText,
   pagingFields,
+  systemFilterFields,
 } from '@/domain/source-inputs.js';
 import { formatSource, sourceOutputShape } from '@/domain/source-output.js';
 import { produceSource } from '@/services/sdwis/drinking-water-service.js';
@@ -25,26 +26,7 @@ export const searchWaterSystemsTool = tool('sdwis_search_water_systems', {
       'Exact seller PWSID on buyer facility records. Facility activity does not restrict this match; activity filters buyer system inventory.',
     ),
     name_contains: optionalText('Case-insensitive substring of the reported system name.'),
-    school_or_daycare: z
-      .boolean()
-      .optional()
-      .describe(
-        'Exact reported school/daycare indicator: true selects Y and false N; unknown source indicators match neither.',
-      ),
-    population_min: z
-      .number()
-      .int()
-      .nonnegative()
-      .optional()
-      .describe('Inclusive minimum reported population.'),
-    population_max: z
-      .number()
-      .int()
-      .nonnegative()
-      .optional()
-      .describe('Inclusive maximum reported population; unknown populations do not match.'),
-    source: optionalText('Exact PRIMARY_SOURCE_CODE: GW, GWP, SW, SWP, GU or GUP.'),
-    system_type: optionalText('Exact system type such as CWS, NTNCWS or TNCWS.'),
+    ...systemFilterFields(),
     activity: z
       .enum(['active', 'inactive', 'all'])
       .default('active')
@@ -104,7 +86,7 @@ export const searchWaterSystemsTool = tool('sdwis_search_water_systems', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
+      when: 'The EPA endpoint returned HTTP 408 or source work exceeded the 45-second budget.',
       recovery: 'Retry the source tool with narrower selectors or try again later.',
     },
     {

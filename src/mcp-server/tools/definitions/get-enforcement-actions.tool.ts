@@ -12,7 +12,7 @@ import { produceSource } from '@/services/sdwis/drinking-water-service.js';
 /** Read public enforcement source text and explicitly paged association rows. */
 export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
   description:
-    'Retrieve reported enforcement actions for a public water system or reported legal-entity state, optionally intersected with county served. Provide pwsid or state for actions. section actions returns source action codes, originator, calendar date and untrusted source comments; it does not imply every record is a federal order or monetary penalty. section associations and violation_id require pwsid and preserve any supplied geographic intersection. Associations page composite PWSID/violation/action keys and snapshot-quarter fields separately. Date filters mean inclusive enforcement date and apply only to actions. Set stage true for a bounded analytical partition.',
+    'Retrieve reported enforcement actions for a public water system or reported legal-entity state, optionally intersected with county served. Provide pwsid or state for actions. section actions returns source action codes, originator, calendar date and untrusted source comments; it does not imply every record is a federal order or monetary penalty. section associations and violation_id require pwsid and preserve any supplied geographic intersection. Associations page composite PWSID/violation/action keys and snapshot-quarter fields separately. Cold EPA association reads (section associations or violation_id) can take minutes and exceed the 45-second work budget, though retrying later can succeed; for direct action lookup without reading associations, match latest_enforcement_id or rtc_enforcement_id from sdwis_get_violations against section actions without violation_id. Date filters mean inclusive enforcement date and apply only to actions. Set stage true for a bounded analytical partition.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -41,7 +41,7 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
       .default(false)
       .describe('Stage a bounded source partition with enabled DataCanvas.'),
     canvas_id: CanvasIdSchema.optional().describe(
-      'Explicit existing canvas capability; requires stage true.',
+      'Canvas from an earlier staged result to add this partition to, including its continuation pages; requires stage true. Omitting it starts a new canvas.',
     ),
     stage_max_rows: z
       .number()
@@ -105,8 +105,9 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
-      recovery: 'Retry the source tool with narrower selectors or try again later.',
+      when: 'The EPA endpoint returned HTTP 408 or source work exceeded the 45-second budget.',
+      recovery:
+        'EPA can take minutes to answer association reads; retrying the same call later can succeed. Violation rows from sdwis_get_violations already expose latest_enforcement_id and rtc_enforcement_id for direct lookup with section actions without violation_id.',
     },
     {
       reason: 'upstream_rate_limited',

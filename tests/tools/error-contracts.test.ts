@@ -72,6 +72,9 @@ const selectionHint =
   'Wait fifteen minutes for source selections to expire, then retry with narrower selectors.';
 const canvasHint =
   'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.';
+/** The framework's own refusal at its per-tenant canvas cap. */
+const tenantCapHint =
+  'Pass a canvas_id you already hold instead of omitting it to create another, or retry once idle canvases pass their TTL.';
 
 describe('source error recovery', () => {
   it.each([
@@ -125,7 +128,15 @@ describe('source error recovery', () => {
           'upstream_unavailable',
         ]),
       );
+      const timeoutContract = tool.errors?.find((entry) => entry.reason === 'upstream_timeout');
+      expect(timeoutContract?.when).toMatch(/45-second budget/i);
     }
+    expect(
+      d.contaminants.errors?.find((entry) => entry.reason === 'upstream_timeout')?.when,
+    ).toMatch(/180-second/i);
+    expect(
+      d.enforcement.errors?.find((entry) => entry.reason === 'upstream_timeout')?.recovery,
+    ).toMatch(/latest_enforcement_id.*rtc_enforcement_id/i);
   });
 
   it('renders exhausted DMAP transport recovery without the private cause', async () => {
@@ -245,11 +256,11 @@ describe('source error recovery', () => {
     for (let i = 0; i < 100; i++) {
       const result = await runToolContract(d.reference, {
         topic: 'coverage',
-        query: `absent-${i}`,
+        limit: 1,
       });
       expect(result.isError).not.toBe(true);
       expectParity(result);
-      expect(result.structuredContent).toMatchObject({ items: [], returned: 0 });
+      expect(result.structuredContent).toMatchObject({ returned: 1, has_more: true });
     }
     for (const [tool, args] of [
       [d.reference, { topic: 'coverage' }],
@@ -292,13 +303,19 @@ describe('canvas error recovery', () => {
     for (let i = 0; i < 16; i++) {
       const result = await runToolContract(d.query, {
         canvas_id: h.canvas_id,
-        sql: `SELECT ${i} AS value`,
+        sql: `SELECT ${i} AS value UNION ALL SELECT ${i + 100} AS value`,
+        limit: 1,
       });
       expect(result.isError).not.toBe(true);
       expectParity(result);
+      expect(result.structuredContent).toMatchObject({ returned: 1, has_more: true });
     }
     failure(
-      await runToolContract(d.query, { canvas_id: h.canvas_id, sql: 'SELECT 17 AS value' }),
+      await runToolContract(d.query, {
+        canvas_id: h.canvas_id,
+        sql: 'SELECT 17 AS value UNION ALL SELECT 117 AS value',
+        limit: 1,
+      }),
       'query_capacity_exhausted',
       'Wait fifteen minutes for retained queries to expire, then retry sdwis_dataframe_query with narrower SQL.',
     );
@@ -329,6 +346,9 @@ describe('canvas error recovery', () => {
   });
 
   it('passes real staging admission failures through every staging producer', async () => {
+    await f.canvas.shutdown(f.ctx);
+    f = fixture(8);
+    d.initCanvasService(f.canvas, 25000);
     const handles = [];
     for (let i = 0; i < 8; i++) handles.push(await stage());
     d.setStageProducer((partition, ctx) => d.getCanvasService().stage(partition, ctx));
@@ -343,7 +363,7 @@ describe('canvas error recovery', () => {
       [d.enforcement, { pwsid: 'WA1234567', stage: true }],
       [d.contaminants, { dataset: 'violations', pwsid: 'WA1234567', stage: true }],
     ] as const)
-      failure(await paced(runToolContract(tool, args)), 'canvas_capacity_exhausted', canvasHint);
+      failure(await paced(runToolContract(tool, args)), 'canvas_capacity_exhausted', tenantCapHint);
     http.verify();
     // Table removal does not release a canvas slot; reusing a held capability does.
     const removed = await runToolContract(d.drop, {

@@ -277,11 +277,66 @@ describe('UCMR shared acquisition and revision leases', () => {
       );
     });
     const pending = instance.acquire(signal());
-    const outcome = expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+    const outcome = expect(pending).rejects.toMatchObject({
+      code: -32004,
+      data: { reason: 'upstream_timeout', retryable: true },
+    });
     const networkSignal = await entered.promise;
     await vi.advanceTimersByTimeAsync(180000);
     await outcome;
     expect(networkSignal.aborted).toBe(true);
+  });
+
+  it('preserves multi-waiter dataset_loading when one waiter times out while another keeps the load', async () => {
+    const response = Promise.withResolvers<Response>();
+    const entered = Promise.withResolvers<AbortSignal>();
+    const instance = service(async (_url, init) => {
+      entered.resolve(init?.signal as AbortSignal);
+      return response.promise;
+    });
+    const shorter = new AbortController();
+    const first = instance.acquire(shorter.signal);
+    const second = instance.acquire(signal());
+    const sharedSignal = await entered.promise;
+    shorter.abort(new DOMException('caller timed out', 'TimeoutError'));
+    await expect(first).rejects.toMatchObject({
+      code: -32000,
+      data: { reason: 'dataset_loading', retryable: true },
+    });
+    expect(sharedSignal.aborted).toBe(false);
+    response.resolve(new Response(archive()));
+    const lease = await second;
+    lease.release();
+  });
+
+  it('classifies a hung conditional HEAD exceeding its 45-second deadline as upstream_timeout', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const entered = Promise.withResolvers<AbortSignal>();
+    const instance = service(async (_url, init) => {
+      if (init?.method !== 'HEAD') return new Response(archive(), { headers: { etag: 'rev-1' } });
+      const requestSignal = init.signal;
+      if (!requestSignal) throw new Error('Missing HEAD signal');
+      entered.resolve(requestSignal);
+      return new Promise<Response>((_resolve, reject) =>
+        requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true }),
+      );
+    });
+    const held = await instance.acquire(signal());
+    try {
+      vi.setSystemTime(Date.now() + 6 * 3600000);
+      const pending = instance.acquire(signal());
+      const outcome = expect(pending).rejects.toMatchObject({
+        code: -32004,
+        data: { reason: 'upstream_timeout', retryable: true },
+      });
+      const headSignal = await entered.promise;
+      await vi.advanceTimersByTimeAsync(45000);
+      await outcome;
+      expect(headSignal.aborted).toBe(true);
+      expect(held.measurements().occurrenceRows).toBe(1);
+    } finally {
+      held.release();
+    }
   });
 
   it('uses freshness and conditional HEAD without replacing a held revision', async () => {

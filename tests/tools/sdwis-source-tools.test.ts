@@ -3,6 +3,7 @@
  * @module tests/tools/sdwis-source-tools.test
  */
 import process from 'node:process';
+import { config as coreConfig } from '@cyanheads/mcp-ts-core/config';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expectParity, network, paced } from '../services/sdwis/sdwis-fixtures.js';
@@ -60,6 +61,10 @@ function error(result: Awaited<ReturnType<typeof runToolContract>>, reason: stri
 const waterPath = /^\/dmapservice\/sdwis\.water_system\//;
 const violationPath = /^\/dmapservice\/sdwis\.violation\//;
 const dictionaryPath = /^\/dmapservice\/sdwis\.ref_code_value\//;
+const hangResponse = (signal: AbortSignal) =>
+  new Promise<Response>((_resolve, reject) =>
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+  );
 
 describe('SDWIS source tool wiring', () => {
   it('keeps explicit discovery PWSID and default active inventory predicates together', async () => {
@@ -950,12 +955,17 @@ describe('SDWIS source tool wiring', () => {
         name === 'enforcement' ? enforcement : name === 'contaminants' ? contaminants : violations;
       const input = {
         state: 'WA',
+        county: 'KING',
         stage: true,
         ...(name === 'contaminants' ? { dataset: 'violations' as const } : {}),
       };
       http = network([
         {
-          path: waterPath,
+          path: /geographic_area\/county_served\/equals\/KING\//,
+          rows: [{ pwsid: 'WA1234567', county_served: 'KING' }],
+        },
+        {
+          path: /water_system\/pwsid\/in\/WA1234567\/and\/state_code\/equals\/WA\//,
           response: (signal) =>
             new Promise<Response>((_resolve, reject) =>
               signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
@@ -975,7 +985,10 @@ describe('SDWIS source tool wiring', () => {
       expect(JSON.stringify(result.notices)).not.toContain('No matching records');
       http.verify();
       http = network([
-        { path: waterPath, rows: [{ pwsid: 'WA1234567', state_code: 'WA' }] },
+        {
+          path: /water_system\/pwsid\/in\/WA1234567\/and\/state_code\/equals\/WA\//,
+          rows: [{ pwsid: 'WA1234567', state_code: 'WA' }],
+        },
         {
           path: name === 'enforcement' ? /sdwis\.enforcement_action\// : violationPath,
           rows: [
@@ -1001,7 +1014,15 @@ describe('SDWIS source tool wiring', () => {
       expect(stage).toHaveBeenCalledTimes(1);
       http.verify();
       http = network([{ path: waterPath, rows: [] }]);
-      const empty = data(await paced(runToolContract(definition, { ...input, state: 'OR' })));
+      const empty = data(
+        await paced(
+          runToolContract(definition, {
+            state: 'OR',
+            stage: true,
+            ...(name === 'contaminants' ? { dataset: 'violations' as const } : {}),
+          }),
+        ),
+      );
       expect(empty).toMatchObject({
         items: [],
         has_more: false,
@@ -1024,7 +1045,11 @@ describe('SDWIS source tool wiring', () => {
       const cancelled = await paced(
         runToolContract(
           definition,
-          { ...input, state: 'CA' },
+          {
+            state: 'CA',
+            stage: true,
+            ...(name === 'contaminants' ? { dataset: 'violations' as const } : {}),
+          },
           { context: { signal: caller.signal } },
         ),
       );
@@ -1763,10 +1788,15 @@ describe('SDWIS source tool wiring', () => {
     },
   );
   it('returns an LCR membership checkpoint before fact I/O', async () => {
+    const page1 = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: `WA${String(i).padStart(7, '0')}`,
+      state_code: 'WA',
+    }));
     let stopped = false;
     http = network([
+      { path: /sdwis\.water_system\/.*\/1:1000\/json$/, rows: page1 },
       {
-        path: waterPath,
+        path: /sdwis\.water_system\/.*\/1001:2000\/json$/,
         response: (signal) =>
           new Promise<Response>((_resolve, reject) =>
             signal.addEventListener(
@@ -1797,23 +1827,38 @@ describe('SDWIS source tool wiring', () => {
     'preserves %s semantics at a county membership checkpoint',
     async (mode) => {
       const caller = new AbortController();
-      http = network([
-        {
-          path: /geographic_area\/county_served\/equals\/KING\//,
-          response: (signal) =>
-            new Promise<Response>((_resolve, reject) =>
-              signal.addEventListener(
-                'abort',
-                () => {
-                  if (mode === 'cancelled')
-                    caller.abort(new DOMException('caller stopped', 'AbortError'));
-                  reject(signal.reason);
-                },
-                { once: true },
-              ),
-            ),
-        },
-      ]);
+      http = network(
+        mode === 'cancelled'
+          ? [
+              {
+                path: /geographic_area\/county_served\/equals\/KING\//,
+                response: (signal) =>
+                  new Promise<Response>((_resolve, reject) =>
+                    signal.addEventListener(
+                      'abort',
+                      () => {
+                        caller.abort(new DOMException('caller stopped', 'AbortError'));
+                        reject(signal.reason);
+                      },
+                      { once: true },
+                    ),
+                  ),
+              },
+            ]
+          : [
+              {
+                path: /geographic_area\/county_served\/equals\/KING\//,
+                rows: [{ pwsid: 'OR1234567', county_served: 'KING', state_served: 'WA' }],
+              },
+              {
+                path: /water_system\/pwsid\/in\/OR1234567\/and\/state_code\/equals\/WA\//,
+                response: (signal) =>
+                  new Promise<Response>((_resolve, reject) =>
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+                  ),
+              },
+            ],
+      );
       const input = { state: 'WA', county: 'KING' };
       const result = await paced(
         runToolContract(violations, input, { context: { signal: caller.signal } }),
@@ -1835,10 +1880,6 @@ describe('SDWIS source tool wiring', () => {
       });
       http.verify();
       http = network([
-        {
-          path: /geographic_area\/county_served\/equals\/KING\//,
-          rows: [{ pwsid: 'OR1234567', county_served: 'KING', state_served: 'WA' }],
-        },
         {
           path: /water_system\/pwsid\/in\/OR1234567\/and\/state_code\/equals\/WA\//,
           rows: [],
@@ -2767,4 +2808,1025 @@ describe('SDWIS source tool wiring', () => {
       );
     },
   );
+
+  it('classifies zero-page fact timeout as retryable upstream_timeout, frees the slot, and keeps caller TimeoutError cancelled', async () => {
+    http = network([{ path: violationPath, response: hangResponse }]);
+    const failed = await paced(runToolContract(violations, { pwsid: 'WA5377050' }));
+    expect(failed).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          code: -32004,
+          data: {
+            reason: 'upstream_timeout',
+            retryable: true,
+            recovery: {
+              hint: 'Retry the source tool with narrower selectors or try again later.',
+            },
+          },
+        },
+      },
+    });
+    expect(JSON.stringify(failed.content)).toContain('upstream_timeout');
+    expect(JSON.stringify(failed.content)).toContain('narrower selectors');
+    expect(vi.getTimerCount()).toBe(0);
+    http.verify();
+
+    // Caller aborting with a TimeoutError remains RequestCancelled (-32011), not upstream_timeout.
+    const caller = new AbortController();
+    http = network([
+      {
+        path: violationPath,
+        response: (signal) =>
+          new Promise<Response>((_resolve, reject) => {
+            setTimeout(() => caller.abort(new DOMException('client timeout', 'TimeoutError')), 100);
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          }),
+      },
+    ]);
+    const cancelled = await paced(
+      runToolContract(violations, { pwsid: 'WA5377050' }, { context: { signal: caller.signal } }),
+    );
+    expect(cancelled).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: -32011 } },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    http.verify();
+
+    // Failed first calls release their selection slot; 100 failed calls do not exhaust capacity.
+    for (let i = 0; i < 100; i++) {
+      http = network([
+        { path: violationPath, response: () => new Response('forbidden', { status: 403 }) },
+      ]);
+      error(await paced(runToolContract(violations, { pwsid: 'WA5377050' })), 'upstream_forbidden');
+      http.verify();
+    }
+    http = network([{ path: violationPath, rows: [{ pwsid: 'WA5377050', violation_id: 'v1' }] }]);
+    expect(data(await paced(runToolContract(violations, { pwsid: 'WA5377050' })))).toMatchObject({
+      returned: 1,
+      has_more: false,
+      source_complete: true,
+    });
+  });
+
+  it('checkpoints fact reads and label enrichment at the reserve after committing a page, and keeps failed continuation cursors valid', async () => {
+    const page1 = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: 'WA5377050',
+      violation_id: `v${String(i).padStart(4, '0')}`,
+      violation_category_code: 'MR',
+    }));
+    const page2 = [{ pwsid: 'WA5377050', violation_id: 'v1000', violation_category_code: 'MR' }];
+    let aborted = false;
+    http = network([
+      { path: /sdwis\.violation\/.*\/1:1000\/json$/, rows: page1 },
+      {
+        path: /sdwis\.ref_code_value\/value_type\/equals\/VIOLATION_CATEGORY_CODE\//,
+        rows: [
+          {
+            value_type: 'VIOLATION_CATEGORY_CODE',
+            value_code: 'MR',
+            value_description: 'Monitoring and Reporting',
+          },
+        ],
+      },
+      {
+        path: /sdwis\.violation\/.*\/1001:2000\/json$/,
+        response: (signal) =>
+          new Promise<Response>((_resolve, reject) =>
+            signal.addEventListener(
+              'abort',
+              () => {
+                aborted = true;
+                reject(signal.reason);
+              },
+              { once: true },
+            ),
+          ),
+      },
+    ]);
+    // Request a narrow query that does not fill limit+1 from page1 alone, so page2 starts and hits reserve.
+    const first = data(
+      await paced(
+        runToolContract(violations, { pwsid: 'WA5377050', limit: 2, date_from: '2099-01-01' }),
+      ),
+    );
+    expect(aborted).toBe(true);
+    expect(first).toMatchObject({
+      items: [],
+      returned: 0,
+      has_more: true,
+      source_complete: false,
+      phase: 'source',
+    });
+    expect(first.next_cursor).toEqual(expect.any(String));
+    expect(JSON.stringify(first.notices)).not.toContain('No matching records');
+    http.verify();
+
+    // Continuation call times out with 0 committed pages -> upstream_timeout, cursor remains valid.
+    const next = {
+      pwsid: 'WA5377050',
+      limit: 2,
+      date_from: '2099-01-01',
+      cursor: String(first.next_cursor),
+    };
+    http = network([{ path: /sdwis\.violation\/.*\/1001:2000\/json$/, response: hangResponse }]);
+    error(await paced(runToolContract(violations, next)), 'upstream_timeout');
+    http.verify();
+
+    // Retrying the same cursor succeeds once EPA answers.
+    http = network([{ path: /sdwis\.violation\/.*\/1001:2000\/json$/, rows: page2 }]);
+    const second = data(await paced(runToolContract(violations, next)));
+    expect(second).toMatchObject({
+      items: [],
+      returned: 0,
+      has_more: false,
+      source_complete: true,
+    });
+  });
+
+  it('checkpoints companion reads at the reserve and skips staging when an incomplete fact checkpoint has zero pending rows', async () => {
+    const { setStageProducer } = await import('../../src/services/sdwis/drinking-water-service.js');
+    const stage = vi.fn<Parameters<typeof setStageProducer>[0]>(async (partition) => ({
+      canvas_id: 'c-1',
+      table_name: 'lcr_p0',
+      row_count: partition.rows.length,
+      source_complete: partition.output.source_complete,
+      expires_at: '2026-10-25T01:00:00Z',
+      pointer: 'Inspect staged rows.',
+    }));
+    setStageProducer(stage);
+    const lcrPage1 = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: 'WA5377050',
+      sample_id: `s${String(i).padStart(4, '0')}`,
+      sampling_start_date: '2024-01-01',
+      sampling_end_date: '2024-06-30',
+    }));
+    http = network([
+      { path: /sdwis\.lcr_sample\/.*\/1:1000\/json$/, rows: lcrPage1 },
+      { path: /sdwis\.lcr_sample\/.*\/1001:2000\/json$/, response: hangResponse },
+    ]);
+    const input = { dataset: 'lcr' as const, pwsid: 'WA5377050', stage: true };
+    const checkpoint = data(await paced(runToolContract(contaminants, input)));
+    expect(checkpoint).toMatchObject({
+      items: [],
+      returned: 0,
+      has_more: true,
+      source_complete: false,
+      phase: 'source',
+    });
+    expect(checkpoint.dataset).toBeUndefined();
+    expect(checkpoint.selection_partition).toBeUndefined();
+    expect(stage).not.toHaveBeenCalled();
+    http.verify();
+
+    http = network([
+      { path: /sdwis\.lcr_sample\/.*\/1001:2000\/json$/, rows: [] },
+      {
+        path: /sdwis\.lcr_sample_result\/.*\/1:1000\/json$/,
+        rows: [
+          {
+            pwsid: 'WA5377050',
+            sample_id: 's0000',
+            sar_id: '1',
+            contaminant_code: 'PB90',
+            sample_measure: 0.002,
+          },
+        ],
+      },
+      {
+        path: /sdwis\.ref_code_value\/value_type\/equals\/CONTAMINANT_CODE\//,
+        rows: [
+          {
+            value_type: 'CONTAMINANT_CODE',
+            value_code: 'PB90',
+            value_description: 'LEAD',
+          },
+        ],
+      },
+    ]);
+    const finished = data(
+      await paced(
+        runToolContract(contaminants, { ...input, cursor: String(checkpoint.next_cursor) }),
+      ),
+    );
+    expect(finished).toMatchObject({
+      returned: 1,
+      has_more: false,
+      source_complete: true,
+      phase: 'preview',
+      dataset: { row_count: 1, source_complete: true },
+      selection_partition: { partition: 0, final_partition: 0 },
+    });
+    expect(stage).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies profile inventory timeout as upstream_timeout and shares one deadline with child sections', async () => {
+    http = network([
+      {
+        path: /sdwis\.water_system\/pwsid\/equals\/WA5377050\/sort\/pwsid\/1:1\/json$/,
+        response: hangResponse,
+      },
+    ]);
+    const invTimeout = await paced(
+      runToolContract(profile, { pwsid: 'WA5377050', section: 'treatment' }),
+    );
+    expect(invTimeout).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { code: -32004, data: { reason: 'upstream_timeout', retryable: true } },
+      },
+    });
+    http.verify();
+
+    // Inventory takes 41 s leaving < 5 s reserve: child section immediately fails upstream_timeout without hanging another 45 s.
+    http = network([
+      {
+        path: /sdwis\.water_system\/pwsid\/equals\/WA5377050\/sort\/pwsid\/1:1\/json$/,
+        response: () =>
+          new Promise<Response>((resolve) =>
+            setTimeout(() => resolve(Response.json([{ pwsid: 'WA5377050' }])), 41000),
+          ),
+      },
+    ]);
+    const sharedTimeout = await paced(
+      runToolContract(profile, { pwsid: 'WA5377050', section: 'treatment' }),
+    );
+    expect(sharedTimeout).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { code: -32004, data: { reason: 'upstream_timeout', retryable: true } },
+      },
+    });
+  });
+
+  it.each([
+    ['associations section', { pwsid: 'MI0002310', section: 'associations' as const }],
+    ['violation_id actions', { pwsid: 'MI0002310', violation_id: '212' }],
+  ])(
+    'surfaces tailored enforcement association recovery on both surfaces when %s exceeds the work budget',
+    async (_label, input) => {
+      http = network([{ path: /sdwis\.violation_enf_assoc\//, response: hangResponse }]);
+      const result = await paced(runToolContract(enforcement, input));
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            code: -32004,
+            data: {
+              reason: 'upstream_timeout',
+              retryable: true,
+              recovery: {
+                hint: expect.stringMatching(/minutes.*latest_enforcement_id.*rtc_enforcement_id/i),
+              },
+            },
+          },
+        },
+      });
+      const text = JSON.stringify(result.content);
+      expect(text).toContain('upstream_timeout');
+      expect(text).toContain('latest_enforcement_id');
+      expect(text).toContain('rtc_enforcement_id');
+      expect(text).toContain('sdwis_get_violations');
+    },
+  );
+
+  it('releases finished single-page and multi-page SDWIS slots immediately while bounding final-cursor replay', async () => {
+    // 105 finished single-page calls (profile summary, violations, reference) never hit selection_capacity_exhausted.
+    for (let i = 0; i < 105; i++) {
+      const pwsid = `OH${String(i).padStart(7, '0')}`;
+      http = network([{ path: waterPath, rows: [{ pwsid }] }]);
+      const res = data(
+        await paced(runToolContract(profile, { pwsid, section: 'summary', limit: 10 })),
+      );
+      expect(res).toMatchObject({ found: true, has_more: false, source_complete: true });
+      http.verify();
+    }
+
+    // 105 finished multi-page selections never hit selection_capacity_exhausted; latest final cursor replays, oldest evicted.
+    const cursors: { index: number; cursor: string; last: Record<string, unknown> }[] = [];
+    for (let i = 0; i < 105; i++) {
+      const first = data(await runToolContract(reference, { topic: 'coverage', limit: 1 }));
+      expect(first.has_more).toBe(true);
+      const cursor = String(first.next_cursor);
+      const last = data(await runToolContract(reference, { topic: 'coverage', limit: 1, cursor }));
+      expect(last.has_more).toBe(false);
+      cursors.push({ index: i, cursor, last });
+    }
+    const newest = cursors.at(-1)!;
+    expect(
+      data(
+        await runToolContract(reference, { topic: 'coverage', limit: 1, cursor: newest.cursor }),
+      ),
+    ).toEqual(newest.last);
+    // Changed selector on finished replay still fails cursor_invalid.
+    error(
+      await runToolContract(reference, { topic: 'sources', limit: 1, cursor: newest.cursor }),
+      'cursor_invalid',
+    );
+    // Oldest replay (beyond 100-entry replay bound) was evicted cleanly without capacity errors.
+    const oldest = cursors[0]!;
+    error(
+      await runToolContract(reference, { topic: 'coverage', limit: 1, cursor: oldest.cursor }),
+      'cursor_invalid',
+    );
+    // Finished final-cursor replay expires after the 15-minute TTL.
+    vi.setSystemTime(Date.now() + 900001);
+    error(
+      await runToolContract(reference, { topic: 'coverage', limit: 1, cursor: newest.cursor }),
+      'cursor_invalid',
+    );
+  });
+
+  it('aborts hung label enrichment at the reserve without committing the page, and classifies staging deadline expiry as upstream_timeout', async () => {
+    // Page 1 readPage succeeds, but label enrichment hangs -> 0 pages committed -> upstream_timeout.
+    http = network([
+      {
+        path: violationPath,
+        rows: [{ pwsid: 'WA5377050', violation_id: 'v1', violation_category_code: 'MR' }],
+      },
+      {
+        path: /sdwis\.ref_code_value\/value_type\/equals\/VIOLATION_CATEGORY_CODE\//,
+        response: hangResponse,
+      },
+    ]);
+    error(await paced(runToolContract(violations, { pwsid: 'WA5377050' })), 'upstream_timeout');
+    http.verify();
+
+    // Staging exceeding the 45-second work budget fails upstream_timeout and keeps a continuation cursor valid.
+    const { setStageProducer } = await import('../../src/services/sdwis/drinking-water-service.js');
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('stage deadline', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    let hangStage = false;
+    setStageProducer(async (partition, ctx) => {
+      if (hangStage) {
+        await new Promise<never>((_resolve, reject) =>
+          ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason), { once: true }),
+        );
+      }
+      return {
+        canvas_id: 'c-stage',
+        table_name: 'violations_p',
+        row_count: partition.rows.length,
+        source_complete: partition.output.source_complete,
+        expires_at: '2026-10-25T01:00:00Z',
+        pointer: 'Inspect staged rows.',
+      };
+    });
+    try {
+      http = network([
+        {
+          path: violationPath,
+          rows: [
+            { pwsid: 'WA5377050', violation_id: 'v1' },
+            { pwsid: 'WA5377050', violation_id: 'v2' },
+          ],
+        },
+      ]);
+      const input = { pwsid: 'WA5377050', stage: true, stage_max_rows: 1 };
+      const p0 = data(await paced(runToolContract(violations, input)));
+      expect(p0).toMatchObject({ returned: 1, has_more: true });
+      const next = { ...input, cursor: String(p0.next_cursor) };
+      hangStage = true;
+      error(await paced(runToolContract(violations, next)), 'upstream_timeout');
+      hangStage = false;
+      const p1 = data(await paced(runToolContract(violations, next)));
+      expect(p1).toMatchObject({
+        items: [{ violation_id: 'v2' }],
+        returned: 1,
+        has_more: false,
+        dataset: { row_count: 1 },
+      });
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('pushes population_max via lessThanEqual on water-system discovery and rejects null or over-cap rows', async () => {
+    http = network([
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/MS/and/population_served_count/greaterThanEqual/0/and/population_served_count/lessThanEqual/0/and/pws_activity_code/equals/A/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'MS0000001',
+            state_code: 'MS',
+            population_served_count: 0,
+            pws_activity_code: 'A',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/MS/and/population_served_count/lessThanEqual/500/and/pws_activity_code/equals/A/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'MS0000002',
+            state_code: 'MS',
+            population_served_count: null,
+            pws_activity_code: 'A',
+          },
+        ],
+      },
+    ]);
+    const zeroResult = data(
+      await paced(runToolContract(search, { state: 'MS', population_min: 0, population_max: 0 })),
+    );
+    expect(zeroResult).toMatchObject({
+      effective_filters: {
+        state: 'MS',
+        state_basis: 'reported_legal_entity',
+        population_min: 0,
+        population_max: 0,
+        activity: 'active',
+      },
+      items: [{ pwsid: 'MS0000001', population_served_count: 0 }],
+      source_complete: true,
+    });
+    error(
+      await paced(runToolContract(search, { state: 'MS', population_max: 500 })),
+      'upstream_contract_changed',
+    );
+  });
+
+  it('applies all five state-mode system filters on violations, preserves sparse/historical violation populations, and binds cursors', async () => {
+    http = network([
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/MS/and/population_served_count/greaterThanEqual/0/and/population_served_count/lessThanEqual/500/and/primary_source_code/equals/GW/and/pws_type_code/equals/CWS/and/is_school_or_daycare_ind/equals/N/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'MS0000001',
+            state_code: 'MS',
+            pws_type_code: 'CWS',
+            primary_source_code: 'GW',
+            is_school_or_daycare_ind: 'N',
+            population_served_count: 250,
+            pws_activity_code: 'A',
+          },
+          {
+            pwsid: 'MS0000002',
+            state_code: 'MS',
+            pws_type_code: 'CWS',
+            primary_source_code: 'GW',
+            is_school_or_daycare_ind: 'N',
+            population_served_count: 0,
+            pws_activity_code: 'I',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/MS0000001%2CMS0000002/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'MS0000001',
+            violation_id: 'V-NULL-POP',
+            population_served_count: null,
+          },
+          {
+            pwsid: 'MS0000002',
+            violation_id: 'V-HIST-POP',
+            population_served_count: 9999,
+          },
+        ],
+      },
+    ]);
+    const baseInput = {
+      state: 'Mississippi',
+      system_type: ' cws ',
+      population_min: 0,
+      population_max: 500,
+      source: ' gw ',
+      school_or_daycare: false,
+      limit: 1,
+    };
+    const first = data(await paced(runToolContract(violations, baseInput)));
+    expect(first).toMatchObject({
+      effective_filters: {
+        state: 'MS',
+        state_basis: 'reported_legal_entity',
+        system_type: 'CWS',
+        population_min: 0,
+        population_max: 500,
+        source: 'GW',
+        school_or_daycare: false,
+      },
+      items: [{ pwsid: 'MS0000001', violation_id: 'V-NULL-POP', population_served_count: null }],
+      returned: 1,
+      has_more: true,
+      source_complete: false,
+    });
+    const cursor = String(first.next_cursor);
+    for (const mutated of [
+      { ...baseInput, system_type: 'NTNCWS', cursor },
+      { ...baseInput, population_min: 1, cursor },
+      { ...baseInput, population_max: 600, cursor },
+      { ...baseInput, source: 'SW', cursor },
+      { ...baseInput, school_or_daycare: true, cursor },
+      { state: 'Mississippi', limit: 1, cursor },
+    ])
+      error(await paced(runToolContract(violations, mutated)), 'cursor_invalid');
+    const second = data(await paced(runToolContract(violations, { ...baseInput, cursor })));
+    expect(second).toMatchObject({
+      items: [{ pwsid: 'MS0000002', violation_id: 'V-HIST-POP', population_served_count: 9999 }],
+      returned: 1,
+      has_more: false,
+      source_complete: false,
+    });
+  });
+
+  it('supports state-mode system filters on sdwis_search_contaminants dataset violations and skips fact reads on empty cohorts', async () => {
+    http = network([
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/VT/and/is_school_or_daycare_ind/equals/Y/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0000001',
+            state_code: 'VT',
+            is_school_or_daycare_ind: 'Y',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/VT0000001/and/contaminant_code/in/1030%2C5000/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0000001',
+            violation_id: 'V-LEAD-1',
+            contaminant_code: '5000',
+            population_served_count: null,
+          },
+        ],
+      },
+      {
+        path: /value_type\/equals\/CONTAMINANT_CODE\//,
+        rows: [
+          {
+            value_type: 'CONTAMINANT_CODE',
+            value_code: '5000',
+            value_description: 'Lead and Copper Rule',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/VT/and/pws_type_code/equals/TNCWS/and/is_school_or_daycare_ind/equals/Y/sort/pwsid/1:1000/json',
+        rows: [],
+      },
+    ]);
+    const found = data(
+      await paced(
+        runToolContract(contaminants, {
+          dataset: 'violations',
+          state: 'VT',
+          school_or_daycare: true,
+          contaminant: 'lead',
+        }),
+      ),
+    );
+    expect(found).toMatchObject({
+      effective_filters: {
+        dataset: 'violations',
+        state: 'VT',
+        state_basis: 'reported_legal_entity',
+        school_or_daycare: true,
+        contaminant: '1030,5000',
+      },
+      items: [expect.objectContaining({ pwsid: 'VT0000001', violation_id: 'V-LEAD-1' })],
+      source_complete: true,
+    });
+    const empty = data(
+      await paced(
+        runToolContract(contaminants, {
+          dataset: 'violations',
+          state: 'VT',
+          system_type: 'tncws',
+          school_or_daycare: true,
+        }),
+      ),
+    );
+    expect(empty).toMatchObject({
+      effective_filters: {
+        dataset: 'violations',
+        state: 'VT',
+        system_type: 'TNCWS',
+        school_or_daycare: true,
+      },
+      items: [],
+      returned: 0,
+      has_more: false,
+      source_complete: true,
+    });
+  });
+
+  it('rejects invalid state-mode system filter combinations before HTTP while treating blank strings as unset', async () => {
+    const invalidCalls = [
+      runToolContract(violations, { system_type: 'CWS' }),
+      runToolContract(violations, { school_or_daycare: false }),
+      runToolContract(violations, { population_min: 0 }),
+      runToolContract(violations, { population_max: 0 }),
+      runToolContract(violations, { pwsid: 'WA1234567', system_type: 'CWS' }),
+      runToolContract(violations, { pwsid: 'WA1234567', state: 'WA', system_type: 'CWS' }),
+      runToolContract(violations, { pwsid: 'WA1234567', school_or_daycare: false }),
+      runToolContract(violations, { pwsid: 'WA1234567', population_max: 0 }),
+      runToolContract(violations, { pwsid: 'WA1234567', population_min: 0 }),
+      runToolContract(violations, { state: 'WA', population_min: 500, population_max: 100 }),
+      runToolContract(violations, { state: 'WA', system_type: 'CWS/1' }),
+      runToolContract(violations, { state: 'WA', source: 'GW?1' }),
+      runToolContract(contaminants, { dataset: 'violations', system_type: 'CWS' }),
+      runToolContract(contaminants, { dataset: 'violations', pwsid: 'WA1234567', source: 'GW' }),
+      runToolContract(contaminants, {
+        dataset: 'violations',
+        pwsid: 'WA1234567',
+        state: 'WA',
+        population_max: 0,
+      }),
+      runToolContract(contaminants, {
+        dataset: 'violations',
+        state: 'WA',
+        population_min: 200,
+        population_max: 100,
+      }),
+      runToolContract(contaminants, { dataset: 'lcr', state: 'WA', system_type: 'CWS' }),
+      runToolContract(contaminants, { dataset: 'lcr', state: 'WA', school_or_daycare: false }),
+      runToolContract(contaminants, { dataset: 'ucmr5', state: 'WA', population_max: 0 }),
+      runToolContract(contaminants, { dataset: 'ucmr5', zip: '98101', source: 'GW' }),
+    ];
+    for (const pending of invalidCalls) error(await pending, 'invalid_selector');
+    const pwsidWithState = await runToolContract(violations, {
+      pwsid: 'WA1234567',
+      state: 'WA',
+      system_type: 'CWS',
+    });
+    error(pwsidWithState, 'invalid_selector');
+    expect(JSON.stringify(pwsidWithState.content)).toContain('state mode');
+    expect(http.calls).toEqual([]);
+
+    // Blank strings preprocess to unset, so pwsid queries remain valid.
+    http = network([
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA1234567/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [],
+      },
+    ]);
+    const blankOk = data(
+      await paced(
+        runToolContract(violations, { pwsid: 'WA1234567', system_type: '   ', source: '\t' }),
+      ),
+    );
+    expect(blankOk).toMatchObject({ items: [], source_complete: true });
+    expect(blankOk.effective_filters).not.toHaveProperty('system_type');
+    expect(blankOk.effective_filters).not.toHaveProperty('source');
+  });
+
+  it('applies all five system filters in county confirm membership phase and isolates filtered membership caches', async () => {
+    const countyRows = [
+      { pwsid: 'WA0000001', county_served: 'KING' },
+      { pwsid: 'WA0000002', county_served: 'KING' },
+    ];
+    http = network([
+      // 1. Filtered county violations call
+      {
+        path: /geographic_area\/county_served\/equals\/KING\//,
+        rows: countyRows,
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/pwsid/in/WA0000001%2CWA0000002/and/state_code/equals/WA/and/population_served_count/greaterThanEqual/100/and/population_served_count/lessThanEqual/500/and/primary_source_code/equals/GW/and/pws_type_code/equals/CWS/and/is_school_or_daycare_ind/equals/Y/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'WA0000001',
+            state_code: 'WA',
+            population_served_count: 250,
+            primary_source_code: 'GW',
+            pws_type_code: 'CWS',
+            is_school_or_daycare_ind: 'Y',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA0000001/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [{ pwsid: 'WA0000001', violation_id: 'V-COUNTY-MATCH' }],
+      },
+      // 2. Same filtered cohort on search_contaminants reuses cached filtered membership (no water_system/geographic_area calls)
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA0000001/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [{ pwsid: 'WA0000001', violation_id: 'V-COUNTY-MATCH' }],
+      },
+      // 3. Unfiltered county violations call MUST NOT reuse filtered membership
+      {
+        path: /geographic_area\/county_served\/equals\/KING\//,
+        rows: countyRows,
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/pwsid/in/WA0000001%2CWA0000002/and/state_code/equals/WA/sort/pwsid/1:1000/json',
+        rows: [
+          { pwsid: 'WA0000001', state_code: 'WA' },
+          { pwsid: 'WA0000002', state_code: 'WA' },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA0000001%2CWA0000002/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [
+          { pwsid: 'WA0000001', violation_id: 'V1' },
+          { pwsid: 'WA0000002', violation_id: 'V2' },
+        ],
+      },
+      // 4. Differently-filtered county call (school_or_daycare: false) MUST NOT reuse either cache
+      {
+        path: /geographic_area\/county_served\/equals\/KING\//,
+        rows: countyRows,
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/pwsid/in/WA0000001%2CWA0000002/and/state_code/equals/WA/and/is_school_or_daycare_ind/equals/N/sort/pwsid/1:1000/json',
+        rows: [{ pwsid: 'WA0000002', state_code: 'WA', is_school_or_daycare_ind: 'N' }],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA0000002/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [{ pwsid: 'WA0000002', violation_id: 'V-NON-SCHOOL' }],
+      },
+    ]);
+    const filtered = {
+      state: 'WA',
+      county: 'King County',
+      system_type: 'CWS',
+      population_min: 100,
+      population_max: 500,
+      source: 'GW',
+      school_or_daycare: true,
+    };
+    const r1 = data(await paced(runToolContract(violations, filtered)));
+    expect(r1.items).toEqual([
+      expect.objectContaining({ pwsid: 'WA0000001', violation_id: 'V-COUNTY-MATCH' }),
+    ]);
+    expect(r1.notices).not.toEqual(
+      expect.arrayContaining([expect.stringContaining('Reused reported')]),
+    );
+
+    const r2 = data(
+      await paced(runToolContract(contaminants, { dataset: 'violations', ...filtered })),
+    );
+    expect(r2.items).toEqual([
+      expect.objectContaining({ pwsid: 'WA0000001', violation_id: 'V-COUNTY-MATCH' }),
+    ]);
+    expect(r2.notices).toEqual(
+      expect.arrayContaining([expect.stringContaining('Reused reported')]),
+    );
+
+    const r3 = data(await paced(runToolContract(violations, { state: 'WA', county: 'King' })));
+    expect(r3.items).toHaveLength(2);
+    expect(r3.notices).not.toEqual(
+      expect.arrayContaining([expect.stringContaining('Reused reported')]),
+    );
+
+    const r4 = data(
+      await paced(
+        runToolContract(violations, { state: 'WA', county: 'King', school_or_daycare: false }),
+      ),
+    );
+    expect(r4.items).toEqual([
+      expect.objectContaining({ pwsid: 'WA0000002', violation_id: 'V-NON-SCHOOL' }),
+    ]);
+    expect(r4.notices).not.toEqual(
+      expect.arrayContaining([expect.stringContaining('Reused reported')]),
+    );
+
+    // 5. Unfiltered resolveMembership (UCMR) shares the unfiltered [state, county] cache entry
+    const { resolveMembership } = await import(
+      '../../src/services/sdwis/drinking-water-service.js'
+    );
+    const ucmrMembership = await paced(
+      resolveMembership({ state: 'WA', county: 'King' }, createMockContext()),
+    );
+    expect([...ucmrMembership.pwsids]).toEqual(['WA0000001', 'WA0000002']);
+    expect(ucmrMembership.reuseNotice).toContain('Reused reported');
+  });
+
+  it('enforces exact system predicates locally during county confirm when pushdown reduces to a prefix', async () => {
+    http = network([
+      {
+        path: /geographic_area\/county_served\/equals\/PIERCE\//,
+        rows: [
+          { pwsid: 'WA0000010', county_served: 'PIERCE' },
+          { pwsid: 'WA0000011', county_served: 'PIERCE' },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/pwsid/in/WA0000010%2CWA0000011/and/state_code/equals/WA/and/pws_type_code/beginsWith/CWS/sort/pwsid/1:1000/json',
+        rows: [
+          { pwsid: 'WA0000010', state_code: 'WA', pws_type_code: 'CWS' },
+          { pwsid: 'WA0000011', state_code: 'WA', pws_type_code: 'CWS+1' },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/WA0000011/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [{ pwsid: 'WA0000011', violation_id: 'V-EXACT-LOCAL' }],
+      },
+    ]);
+    const result = data(
+      await paced(
+        runToolContract(violations, { state: 'WA', county: 'Pierce', system_type: 'CWS+1' }),
+      ),
+    );
+    expect(result).toMatchObject({
+      effective_filters: {
+        state: 'WA',
+        county: 'PIERCE',
+        system_type: 'CWS+1',
+      },
+      items: [expect.objectContaining({ pwsid: 'WA0000011', violation_id: 'V-EXACT-LOCAL' })],
+      source_complete: true,
+    });
+  });
+
+  it('emits bundled reference provenance across all five topics on initial and cursor pages without SDWIS caveats', async () => {
+    const expectedTopics = [
+      ['identifiers', 'https://echo.epa.gov/tools/data-downloads/sdwis-download-summary'],
+      ['system_types', 'https://www.epa.gov/dwreginfo/information-about-public-water-systems'],
+      ['sources', 'https://www.epa.gov/enviro/envirofacts-data-service-api'],
+      [
+        'standards',
+        'https://www.epa.gov/ground-water-and-drinking-water/national-primary-drinking-water-regulations',
+      ],
+      ['coverage', 'https://echo.epa.gov/tools/data-downloads/sdwis-download-summary'],
+    ] as const;
+    expect(reference.output.shape.provenance.shape.retrieved_at.description).toMatch(
+      /bundled reference response time/i,
+    );
+    for (const [topic, url] of expectedTopics) {
+      const firstResult = await runToolContract(reference, { topic, limit: 1 });
+      const first = data(firstResult);
+      const firstText = JSON.stringify(firstResult.content);
+      const expectedProvenance = {
+        source: 'epa-drinking-water-mcp-server bundled reference',
+        url,
+        published_release: coreConfig.mcpServerVersion,
+        consistency: 'bundled_reference',
+        caveats: [],
+        retrieved_at: '2026-10-25T00:00:00.000Z',
+      };
+      expect(first.provenance).toEqual(expectedProvenance);
+      expect(first.has_more).toBe(true);
+      expect(JSON.stringify(first.notices)).not.toContain('quarterly publication');
+      expect(firstText).toContain('bundled_reference');
+      expect(firstText).toContain(url);
+      expect(firstText).not.toContain('EPA SDWIS DMAP');
+      expect(firstText).not.toContain('sdwa-download-summary');
+      const cursor = String(first.next_cursor);
+      vi.setSystemTime(new Date('2026-10-25T00:00:05Z'));
+      const secondResult = await runToolContract(reference, { topic, limit: 100, cursor });
+      const second = data(secondResult);
+      const secondText = JSON.stringify(secondResult.content);
+      expect(second.provenance).toEqual({
+        ...expectedProvenance,
+        retrieved_at: '2026-10-25T00:00:05.000Z',
+      });
+      expect(second.has_more).toBe(false);
+      expect(JSON.stringify(second.notices)).not.toContain('quarterly publication');
+      expect(secondText).toContain('bundled_reference');
+      expect(secondText).not.toContain('EPA SDWIS DMAP');
+      expect(secondText).not.toContain('sdwa-download-summary');
+      // Replaying the finished final cursor keeps the same bundled provenance and zero SDWIS caveat.
+      const replayed = data(await runToolContract(reference, { topic, limit: 100, cursor }));
+      expect(replayed).toEqual(second);
+      const allItems = [
+        ...(first.items as Record<string, unknown>[]),
+        ...(second.items as Record<string, unknown>[]),
+      ];
+      if (topic === 'identifiers' || topic === 'coverage')
+        expect(JSON.stringify(allItems)).not.toContain('sdwa-download-summary');
+      if (topic === 'system_types') for (const row of allItems) expect(row.source).toBe(url);
+      vi.setSystemTime(new Date('2026-10-25T00:00:00Z'));
+    }
+    const clamped = data(await runToolContract(reference, { topic: 'standards', limit: 501 }));
+    expect(clamped.notices).toEqual([expect.stringContaining('clamped to 500')]);
+    expect(JSON.stringify(clamped.notices)).not.toContain('quarterly publication');
+    expect(http.calls).toEqual([]);
+  });
+
+  it('emits a dedicated empty-reference notice for zero-match bundled and dynamic reference queries', async () => {
+    const bundledEmptyResult = await runToolContract(reference, {
+      topic: 'standards',
+      query: 'NONEXISTENT_TERM_XYZ',
+    });
+    const bundledEmpty = data(bundledEmptyResult);
+    expect(bundledEmpty).toMatchObject({
+      items: [],
+      returned: 0,
+      has_more: false,
+      source_complete: true,
+      notices: ['No matching reference entries; broaden or omit query.'],
+    });
+    expect(JSON.stringify(bundledEmptyResult.content)).toContain(
+      'No matching reference entries; broaden or omit query.',
+    );
+    expect(JSON.stringify(bundledEmptyResult.content)).not.toContain('sdwis_get_system_profile');
+    expect(JSON.stringify(bundledEmptyResult.content)).not.toContain('topic coverage');
+    http = network([{ path: dictionaryPath, rows: [] }]);
+    const dynamicEmptyResult = await paced(
+      runToolContract(reference, { topic: 'violation_types', query: 'NONEXISTENT_TERM_XYZ' }),
+    );
+    const dynamicEmpty = data(dynamicEmptyResult);
+    expect(dynamicEmpty.provenance).toMatchObject({
+      source: 'EPA SDWIS DMAP',
+      consistency: 'quarterly_non_atomic',
+    });
+    expect(dynamicEmpty.notices).toEqual([
+      expect.stringContaining('quarterly publication'),
+      'No matching reference entries; broaden or omit query.',
+    ]);
+    expect(JSON.stringify(dynamicEmptyResult.content)).not.toContain('sdwis_get_system_profile');
+    expect(JSON.stringify(dynamicEmptyResult.content)).not.toContain('topic coverage');
+  });
+
+  it('emits exact missing-system and empty-section profile notices without pointing back to profile or summary', async () => {
+    const sectionPaths = {
+      geography: /^\/dmapservice\/sdwis\.geographic_area\//,
+      service_areas: /^\/dmapservice\/sdwis\.service_area\//,
+      treatment: /^\/dmapservice\/sdwis\.treatment\//,
+      facilities: /^\/dmapservice\/sdwis\.water_system_facility\//,
+    } as const;
+
+    // 1. found: false across all 5 sections -> single missing-system notice pointing to sdwis_search_water_systems
+    for (const section of [
+      'summary',
+      'geography',
+      'service_areas',
+      'treatment',
+      'facilities',
+    ] as const) {
+      http = network(
+        section === 'summary'
+          ? [{ path: waterPath, rows: [] }]
+          : [
+              { path: waterPath, rows: [] },
+              { path: sectionPaths[section], rows: [] },
+            ],
+      );
+      const raw = await paced(runToolContract(profile, { pwsid: 'ZZ9999999', section }));
+      const parsed = data(raw);
+      expect(parsed).toMatchObject({ found: false, items: [], returned: 0, source_complete: true });
+      const notices = parsed.notices as string[];
+      expect(notices).toHaveLength(2);
+      expect(notices[0]).toContain('quarterly publication');
+      expect(notices[1]).toContain('sdwis_search_water_systems');
+      const rendered = JSON.stringify(raw.content);
+      expect(rendered).toContain('sdwis_search_water_systems');
+      expect(rendered).not.toContain('sdwis_get_system_profile');
+      expect(rendered).not.toContain('section summary');
+      expect(rendered).not.toContain('No matching records');
+      http.verify();
+    }
+
+    // 2. found: true with empty child section across all 4 child sections -> single empty-section notice
+    for (const section of ['geography', 'service_areas', 'treatment', 'facilities'] as const) {
+      http = network([
+        { path: waterPath, rows: [{ pwsid: 'WA1234567' }] },
+        { path: sectionPaths[section], rows: [] },
+      ]);
+      const raw = await paced(runToolContract(profile, { pwsid: 'WA1234567', section }));
+      const parsed = data(raw);
+      expect(parsed).toMatchObject({ found: true, items: [], returned: 0, source_complete: true });
+      const notices = parsed.notices as string[];
+      expect(notices).toHaveLength(2);
+      expect(notices[0]).toContain('quarterly publication');
+      expect(notices[1]).toContain(section);
+      expect(notices[1]).toContain('WA1234567');
+      const rendered = JSON.stringify(raw.content);
+      expect(rendered).not.toContain('sdwis_get_system_profile');
+      expect(rendered).not.toContain('section summary');
+      expect(rendered).not.toContain('sdwis_search_water_systems');
+      expect(rendered).not.toContain('No matching records');
+      http.verify();
+    }
+
+    // 3. found: true with empty facilities selection by facility_id -> mentions facility_id, no self-pointer
+    http = network([
+      { path: waterPath, rows: [{ pwsid: 'WA1234567' }] },
+      { path: sectionPaths.facilities, rows: [] },
+    ]);
+    const filteredEmpty = await paced(
+      runToolContract(profile, { pwsid: 'WA1234567', section: 'facilities', facility_id: 'F-404' }),
+    );
+    const filteredParsed = data(filteredEmpty);
+    expect(filteredParsed).toMatchObject({ found: true, items: [], returned: 0 });
+    expect((filteredParsed.notices as string[])[1]).toContain('F-404');
+    expect(JSON.stringify(filteredEmpty.content)).not.toContain('sdwis_get_system_profile');
+    expect(JSON.stringify(filteredEmpty.content)).not.toContain('section summary');
+    http.verify();
+
+    // 4. found: true on summary -> items is [] and returned is 0 by design, with NO empty notice
+    http = network([{ path: waterPath, rows: [{ pwsid: 'WA1234567', pws_name: 'Found System' }] }]);
+    const foundSummary = await paced(
+      runToolContract(profile, { pwsid: 'WA1234567', section: 'summary' }),
+    );
+    const foundSummaryParsed = data(foundSummary);
+    expect(foundSummaryParsed).toMatchObject({
+      found: true,
+      items: [],
+      returned: 0,
+      system: { pwsid: 'WA1234567', pws_name: 'Found System' },
+    });
+    expect(foundSummaryParsed.notices).toHaveLength(1);
+    expect((foundSummaryParsed.notices as string[])[0]).toContain('quarterly publication');
+    http.verify();
+  });
 });

@@ -14,7 +14,11 @@ const provenanceSchema = z
   .object({
     source: z.string().describe('EPA source name.'),
     url: z.string().describe('Public source URL.'),
-    retrieved_at: z.string().describe('HTTP retrieval time, not observation or snapshot time.'),
+    retrieved_at: z
+      .string()
+      .describe(
+        'HTTP retrieval time or bundled reference response time, not observation or snapshot time.',
+      ),
     last_modified: z.string().optional().describe('HTTP Last-Modified when provided.'),
     published_release: z
       .string()

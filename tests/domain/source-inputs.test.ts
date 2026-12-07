@@ -8,6 +8,7 @@ import {
   geographyFields,
   normalizeSelectors,
   pagingFields,
+  selectionFilters,
 } from '@/domain/source-inputs.js';
 import { getEnforcementActionsTool } from '@/mcp-server/tools/definitions/get-enforcement-actions.tool.js';
 import { getSystemProfileTool } from '@/mcp-server/tools/definitions/get-system-profile.tool.js';
@@ -195,5 +196,66 @@ describe('raw source selector compatibility', () => {
       });
       expect(measurements[6]! / Math.max(measurements[0]!, 1)).toBeLessThan(256);
     }
+  });
+
+  it('preserves water-system cohort selector schemas and normalization across discovery and violation tools', () => {
+    for (const tool of [searchWaterSystemsTool, getViolationsTool, searchContaminantsTool]) {
+      const base = tool === searchContaminantsTool ? { dataset: 'violations' as const } : {};
+      const parsed = tool.input.parse({
+        ...base,
+        state: 'Mississippi',
+        system_type: ' cws ',
+        source: ' gw ',
+        population_min: 0,
+        population_max: 500,
+        school_or_daycare: false,
+      });
+      expect(parsed).toMatchObject({
+        state: 'Mississippi',
+        system_type: 'cws',
+        source: 'gw',
+        population_min: 0,
+        population_max: 500,
+        school_or_daycare: false,
+      });
+      expect(normalizeSelectors(parsed)).toMatchObject({
+        state: 'MS',
+        state_basis: 'reported_legal_entity',
+        system_type: 'CWS',
+        source: 'GW',
+        population_min: 0,
+        population_max: 500,
+        school_or_daycare: false,
+      });
+      const blankParsed = tool.input.parse({
+        ...base,
+        state: 'MS',
+        system_type: ' \t\n ',
+        source: '  ',
+      });
+      expect(blankParsed.system_type).toBeUndefined();
+      expect(blankParsed.source).toBeUndefined();
+      expect(selectionFilters(blankParsed)).not.toHaveProperty('system_type');
+      expect(selectionFilters(blankParsed)).not.toHaveProperty('source');
+      for (const bad of [
+        { population_min: -1 },
+        { population_max: -1 },
+        { population_min: 1.5 },
+        { population_max: 1.5 },
+        { school_or_daycare: 'Y' },
+      ])
+        expect(tool.input.safeParse({ ...base, state: 'MS', ...bad }).success).toBe(false);
+    }
+    for (const bad of ['CWS/1', 'CWS\\1', 'CWS?1', 'CWS#1', 'CWS%1', 'C\nWS', 'C\x7fWS']) {
+      expect(() => normalizeSelectors({ system_type: bad })).toThrow(
+        'Selector contains path or control characters.',
+      );
+      expect(() => normalizeSelectors({ source: bad })).toThrow(
+        'Selector contains path or control characters.',
+      );
+    }
+    expect(() => normalizeSelectors({ population_min: 501, population_max: 500 })).toThrow(
+      'population_min must not exceed population_max.',
+    );
   });
 });

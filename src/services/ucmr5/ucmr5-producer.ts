@@ -16,7 +16,12 @@ import {
   zipColumns,
 } from '@/domain/ucmr5-schemas.js';
 import { getCanvasService } from '@/services/dataframe/canvas-service.js';
-import { resolveMembership, type UcmrInput } from '@/services/sdwis/drinking-water-service.js';
+import {
+  resolveMembership,
+  runWithNativeDeadline,
+  type UcmrInput,
+  WORK_BUDGET_MS,
+} from '@/services/sdwis/drinking-water-service.js';
 import type { Ucmr5Selection } from './ucmr5-index.js';
 import type { Ucmr5Service } from './ucmr5-service.js';
 
@@ -83,6 +88,10 @@ export function createUcmrProducer(
     for (const [key, pointer] of pointers)
       if (pointer.job === job && pointer.step !== job.step) pointers.delete(key);
   };
+  const releaseJob = (job: Job) => {
+    jobs.delete(job);
+    for (const [key, pointer] of pointers) if (pointer.job === job) pointers.delete(key);
+  };
   return async (input: UcmrInput, ctx: Context): Promise<SourceOutput> => {
     const { limit, notices } = resolveInlineLimit(input.limit ?? 10, ctx);
     if (input.stage) getCanvasService();
@@ -131,9 +140,8 @@ export function createUcmrProducer(
     const current = job;
     current.touched = Date.now();
     current.busy = true;
-    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(180000)]);
     try {
-      const lease = await service.acquire(signal);
+      const lease = await service.acquire(ctx.signal);
       try {
         loadedCatalog?.(lease.contaminants(), lease.revision.archive_url);
         if (current.revision && current.revision !== lease.revision.archive_sha256)
@@ -170,7 +178,14 @@ export function createUcmrProducer(
               : []),
           ],
         };
-        const workSignal = AbortSignal.any([signal, AbortSignal.timeout(45000)]);
+        const workDeadline = Date.now() + WORK_BUDGET_MS;
+        const budget = <T>(run: (signal: AbortSignal) => Promise<T>) =>
+          runWithNativeDeadline(
+            workDeadline,
+            ctx.signal,
+            run,
+            'UCMR source work exceeded the 45-second budget.',
+          );
         if (!current.membershipDone) {
           const membership = await resolveMembership(
             {
@@ -179,7 +194,8 @@ export function createUcmrProducer(
               county: input.county,
               cursor: current.membershipCursor,
             },
-            { ...ctx, signal: workSignal },
+            ctx,
+            workDeadline,
           );
           current.membershipDone = membership.source_complete;
           current.ids = membership.pwsids;
@@ -211,11 +227,8 @@ export function createUcmrProducer(
         };
         const target = input.stage ? stageMax : limit + 1;
         if (!current.exhausted && current.pending.length < target) {
-          const page = await lease.search(
-            selection,
-            current.offset,
-            target - current.pending.length,
-            workSignal,
+          const page = await budget((signal) =>
+            lease.search(selection, current.offset, target - current.pending.length, signal),
           );
           const candidate = [...current.pending, ...page.items];
           let bytes = new TextEncoder().encode(JSON.stringify(candidate)).byteLength;
@@ -247,24 +260,26 @@ export function createUcmrProducer(
         if (result.has_more) result.next_cursor = mint(current);
         else delete result.next_cursor;
         if (staged) {
-          const companions = await lease.companions(staged, workSignal);
-          result.dataset = await getCanvasService().stageRelations(
-            { ...input },
-            result,
-            [
-              { relation: 'ucmr5_results', rows: staged, schema: schema(occurrenceColumns) },
-              {
-                relation: 'ucmr5_additional',
-                rows: companions.additional,
-                schema: schema(additionalColumns),
-              },
-              {
-                relation: 'ucmr5_zip_membership',
-                rows: companions.zipMemberships,
-                schema: schema(zipColumns),
-              },
-            ],
-            { ...ctx, signal: workSignal },
+          const companions = await budget((signal) => lease.companions(staged, signal));
+          result.dataset = await budget((signal) =>
+            getCanvasService().stageRelations(
+              { ...input },
+              result,
+              [
+                { relation: 'ucmr5_results', rows: staged, schema: schema(occurrenceColumns) },
+                {
+                  relation: 'ucmr5_additional',
+                  rows: companions.additional,
+                  schema: schema(additionalColumns),
+                },
+                {
+                  relation: 'ucmr5_zip_membership',
+                  rows: companions.zipMemberships,
+                  schema: schema(zipColumns),
+                },
+              ],
+              { ...ctx, signal },
+            ),
           );
           result.phase = result.has_more ? 'source' : 'preview';
         }
@@ -276,15 +291,22 @@ export function createUcmrProducer(
           result.notices.push(
             'Retrieval is exhausted; earlier rows were delivered in previous outputs or staged partitions, so this output is not the entire selected source.',
           );
+        if (!result.has_more) {
+          releaseJob(current);
+          return result;
+        }
         current.pending.splice(0, consumed);
         current.deliveredRows += consumed;
-        if (consumed || !result.has_more) current.partition++;
+        if (consumed) current.partition++;
         advance(current);
         current.touched = Date.now();
         return result;
       } finally {
         lease.release();
       }
+    } catch (error) {
+      if (!supplied) releaseJob(current);
+      throw error;
     } finally {
       current.busy = false;
     }

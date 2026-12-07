@@ -384,4 +384,61 @@ describe('DMAP network boundary', () => {
     });
     expect(JSON.stringify(error)).not.toContain('NETWORK-CANARY');
   });
+  it('pushes lessThanEqual alone and alongside greaterThanEqual, excludes nulls, and rejects ignored bounds', async () => {
+    const maxPop = {
+      column: 'population_served_count',
+      operator: 'lessThanEqual' as const,
+      value: '500',
+    };
+    const bounds = [
+      { column: 'population_served_count', operator: 'greaterThanEqual' as const, value: '100' },
+      maxPop,
+    ];
+    expect(client.pushdownPredicates(bounds)).toEqual(bounds);
+    expect(
+      client.matchesPredicates({ pwsid: 'WA1234567', population_served_count: 500 }, [maxPop]),
+    ).toBe(true);
+    expect(
+      client.matchesPredicates({ pwsid: 'WA1234567', population_served_count: 0 }, [
+        { column: 'population_served_count', operator: 'lessThanEqual' as const, value: '0' },
+      ]),
+    ).toBe(true);
+    expect(
+      client.matchesPredicates({ pwsid: 'WA1234567', population_served_count: 501 }, [maxPop]),
+    ).toBe(false);
+    expect(
+      client.matchesPredicates({ pwsid: 'WA1234567', population_served_count: null }, [maxPop]),
+    ).toBe(false);
+    expect(client.matchesPredicates({ pwsid: 'WA1234567' }, [maxPop])).toBe(false);
+    const boundedPath =
+      '/dmapservice/sdwis.water_system/population_served_count/greaterThanEqual/100/and/population_served_count/lessThanEqual/500/sort/pwsid/1:1000/json';
+    http = network([
+      {
+        path: boundedPath,
+        rows: [
+          { pwsid: 'WA1234567', population_served_count: 100 },
+          { pwsid: 'WA1234568', population_served_count: 500 },
+        ],
+      },
+      {
+        path: boundedPath,
+        rows: [{ pwsid: 'WA1234569', population_served_count: 501 }],
+      },
+      {
+        path: boundedPath,
+        rows: [{ pwsid: 'WA1234570', population_served_count: null }],
+      },
+    ]);
+    const page = await paced(client.readPage('water_system', bounds, 1, 1000, signal()));
+    expect(page.rows).toEqual([
+      { pwsid: 'WA1234567', population_served_count: 100 },
+      { pwsid: 'WA1234568', population_served_count: 500 },
+    ]);
+    await expect(
+      paced(client.readPage('water_system', bounds, 1, 1000, signal())),
+    ).rejects.toMatchObject({ data: { reason: 'upstream_contract_changed' } });
+    await expect(
+      paced(client.readPage('water_system', bounds, 1, 1000, signal())),
+    ).rejects.toMatchObject({ data: { reason: 'upstream_contract_changed' } });
+  });
 });

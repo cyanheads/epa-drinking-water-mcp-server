@@ -4,13 +4,18 @@
  */
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ucmrReferenceCatalog } from '../../src/domain/reference.js';
 import type { SourceOutput } from '../../src/domain/source-output.js';
+import { listReferenceTool } from '../../src/mcp-server/tools/definitions/list-reference.tool.js';
 import { searchContaminantsTool as tool } from '../../src/mcp-server/tools/definitions/search-contaminants.tool.js';
 import {
   getCanvasService,
   initCanvasService,
 } from '../../src/services/dataframe/canvas-service.js';
-import { setUcmrProducer } from '../../src/services/sdwis/drinking-water-service.js';
+import {
+  setUcmrProducer,
+  setUcmrReferenceProvider,
+} from '../../src/services/sdwis/drinking-water-service.js';
 import { createUcmrProducer } from '../../src/services/ucmr5/ucmr5-producer.js';
 import { Ucmr5Service } from '../../src/services/ucmr5/ucmr5-service.js';
 import { fixture } from '../services/dataframe/canvas-fixtures.js';
@@ -312,7 +317,10 @@ describe('real UCMR producer through tool contract', () => {
     vi.setSystemTime(Date.now() + 600000);
     const second = await produce({ ...scope, limit: 1, cursor: first.next_cursor }, ctx);
     expect(second.items.map((row) => row.sample_id)).toEqual(['second']);
-    for (let i = 0; i < 99; i++) await produce({ ...scope, date_from: '2025-01-01' }, ctx);
+    for (let i = 0; i < 99; i++) {
+      const active = await produce({ ...scope, limit: 1 }, ctx);
+      expect(active.has_more).toBe(true);
+    }
     await expect(produce(scope, ctx)).rejects.toMatchObject({
       data: { reason: 'selection_capacity_exhausted' },
     });
@@ -377,10 +385,19 @@ describe('real UCMR producer through tool contract', () => {
     bind(producer(service));
     (await service.acquire(new AbortController().signal)).release();
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const page1 = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: `WA${String(i).padStart(7, '0')}`,
+      state_code: 'WA',
+    }));
+    const page2 = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: `WA${String(1000 + i).padStart(7, '0')}`,
+      state_code: 'WA',
+    }));
     let stopped = false;
     const http = network([
+      { path: /\/sdwis\.water_system\/.*\/1:1000\/json$/, rows: page1 },
       {
-        path: /\/sdwis\.water_system\/.*\/1:1000\/json$/,
+        path: /\/sdwis\.water_system\/.*\/1001:2000\/json$/,
         response: (signal) =>
           new Promise<Response>((_resolve, reject) =>
             signal.addEventListener(
@@ -393,17 +410,15 @@ describe('real UCMR producer through tool contract', () => {
             ),
           ),
       },
+      { path: /\/sdwis\.water_system\/.*\/1001:2000\/json$/, rows: page2 },
       {
-        path: /\/sdwis\.water_system\/.*\/1:1000\/json$/,
+        path: /\/sdwis\.water_system\/.*\/2001:3000\/json$/,
         response: (signal) =>
           new Promise<Response>((_resolve, reject) =>
             signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
           ),
       },
-      {
-        path: /\/sdwis\.water_system\/.*\/1:1000\/json$/,
-        rows: [{ pwsid: 'WA0000000', state_code: 'WA' }],
-      },
+      { path: /\/sdwis\.water_system\/.*\/2001:3000\/json$/, rows: [] },
     ]);
     const input = { dataset: 'ucmr5' as const, state: 'WA' };
     const first = data(await paced(runToolContract(deadlineTool, input)));
@@ -975,4 +990,152 @@ describe('real UCMR producer through tool contract', () => {
       expect(JSON.stringify(rejected.content)).toContain('limit');
     }
   });
+
+  it('releases finished UCMR selection slots immediately and classifies zero-page membership timeout as upstream_timeout', async () => {
+    const service = install([occurrence()]);
+    (await service.acquire(new AbortController().signal)).release();
+    // 105 finished single-page UCMR calls never exhaust the 100-slot live cap.
+    for (let i = 0; i < 105; i++) {
+      const done = data(await runToolContract(tool, { ...scope, limit: 10 }));
+      expect(done).toMatchObject({ returned: 1, has_more: false, source_complete: true });
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const http = network([
+      {
+        path: /\/sdwis\.water_system\/state_code\/equals\/ID\/.*\/1:1000\/json$/,
+        response: (signal) =>
+          new Promise<Response>((_resolve, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+          ),
+      },
+    ]);
+    const timedOut = await paced(runToolContract(tool, { dataset: 'ucmr5', state: 'ID' }));
+    expect(timedOut).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { code: -32004, data: { reason: 'upstream_timeout', retryable: true } },
+      },
+    });
+    expect(JSON.stringify(timedOut.content)).toContain('upstream_timeout');
+    http.verify();
+
+    // Completed resolveMembership calls release their SDWIS membership slots immediately (105 distinct scopes).
+    const { resolveMembership } = await import(
+      '../../src/services/sdwis/drinking-water-service.js'
+    );
+    for (let i = 0; i < 105; i++) {
+      const pwsid = `ID${String(i).padStart(7, '0')}`;
+      const mem = await resolveMembership({ pwsid }, createMockContext());
+      expect(mem.source_complete).toBe(true);
+      expect([...mem.pwsids]).toEqual([pwsid]);
+    }
+  });
+
+  it.each(['lithium', 'Lithium'] as const)(
+    'retains PFAS family row and labeled %s row in sdwis_list_reference(contaminants) before and after archive load',
+    async (lithiumSpelling) => {
+      let catalog = ucmrReferenceCatalog();
+      setUcmrReferenceProvider(() => catalog);
+      try {
+        // Pre-load catalog preserves PFAS family row and lithium label verbatim.
+        expect(ucmrReferenceCatalog([])).toEqual(catalog);
+        expect(catalog).toEqual([
+          {
+            namespace: 'UCMR5',
+            code: 'PFAS',
+            label:
+              '29 PFAS analytes; exact archive analyte spellings become available after the first sdwis_search_contaminants call with dataset ucmr5.',
+            source: 'https://www.epa.gov/dwucmr/fifth-unregulated-contaminant-monitoring-rule',
+          },
+          {
+            namespace: 'UCMR5',
+            code: 'lithium',
+            label: 'Lithium occurrence, separate from PFAS.',
+            source: 'https://www.epa.gov/dwucmr/fifth-unregulated-contaminant-monitoring-rule',
+          },
+        ]);
+
+        // Load archive containing PFOA, PFOS and the tested lithium spelling through createUcmrProducer.
+        const bytes = archive(
+          relations([
+            occurrence({ SampleID: 's1', Contaminant: 'PFOA' }),
+            occurrence({ SampleID: 's2', Contaminant: 'PFOS' }),
+            occurrence({ SampleID: 's3', Contaminant: lithiumSpelling }),
+          ]),
+        );
+        const service = new Ucmr5Service({ fetch: async () => new Response(bytes) });
+        services.push(service);
+        setUcmrProducer(
+          createUcmrProducer(service, (names, url) => {
+            catalog = ucmrReferenceCatalog(names, url);
+          }),
+        );
+        const loaded = data(await runToolContract(tool, scope));
+        expect(loaded.returned).toBe(3);
+
+        // Query contaminants reference through sdwis_list_reference for both 'PF' and 'lithium'.
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        const http = network([
+          { path: /^\/dmapservice\/sdwis\.ref_code_value\//, rows: [] },
+          { path: /^\/dmapservice\/sdwis\.ref_code_value\//, rows: [] },
+        ]);
+        const pfRaw = await paced(
+          runToolContract(listReferenceTool, { topic: 'contaminants', query: 'PF' }),
+        );
+        expect(pfRaw.isError).not.toBe(true);
+        expectParity(pfRaw);
+        const pf = listReferenceTool.output.parse(pfRaw.structuredContent);
+        expect(pf.items).toEqual([
+          {
+            namespace: 'UCMR5',
+            code: 'PFAS',
+            label:
+              '29 PFAS analytes; use PFAS for the full family or an exact archive analyte spelling listed in this catalog.',
+            source: 'https://www.epa.gov/dwucmr/fifth-unregulated-contaminant-monitoring-rule',
+          },
+          {
+            namespace: 'UCMR5',
+            code: 'PFOA',
+            label: 'PFOA',
+            source: loaded.provenance.url,
+          },
+          {
+            namespace: 'UCMR5',
+            code: 'PFOS',
+            label: 'PFOS',
+            source: loaded.provenance.url,
+          },
+          {
+            namespace: 'UCMR5',
+            code: lithiumSpelling,
+            label: 'Lithium occurrence, separate from PFAS.',
+            source: loaded.provenance.url,
+          },
+        ]);
+        const pfText = JSON.stringify(pfRaw.content);
+        expect(pfText).toContain('Lithium occurrence, separate from PFAS.');
+        expect(pfText).toContain(lithiumSpelling);
+        expect(pfText).toContain('PFAS');
+
+        const liRaw = await paced(
+          runToolContract(listReferenceTool, { topic: 'contaminants', query: 'lithium' }),
+        );
+        expect(liRaw.isError).not.toBe(true);
+        expectParity(liRaw);
+        const li = listReferenceTool.output.parse(liRaw.structuredContent);
+        expect(li.items).toEqual([
+          {
+            namespace: 'UCMR5',
+            code: lithiumSpelling,
+            label: 'Lithium occurrence, separate from PFAS.',
+            source: loaded.provenance.url,
+          },
+        ]);
+        expect(JSON.stringify(liRaw.content)).toContain('Lithium occurrence, separate from PFAS.');
+        http.verify();
+      } finally {
+        setUcmrReferenceProvider(() => []);
+      }
+    },
+  );
 });

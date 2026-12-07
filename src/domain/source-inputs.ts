@@ -51,6 +51,46 @@ export const geographyFields = {
     'County served, requiring state; terminal County is ignored for matching, never inferred from operator address.',
   ),
 };
+/** Shared WATER_SYSTEM cohort selectors for discovery and state-mode violation membership. */
+export const systemFilterKeys = [
+  'system_type',
+  'population_min',
+  'population_max',
+  'source',
+  'school_or_daycare',
+] as const;
+/** True when any WATER_SYSTEM cohort selector is supplied (including false or 0). */
+export function hasSystemFilter(input: Record<string, unknown>): boolean {
+  return systemFilterKeys.some((key) => input[key] !== undefined);
+}
+/** Shared WATER_SYSTEM cohort selector schemas; optional scope prefixes each field description. */
+export function systemFilterFields(scope = '') {
+  const prefix = scope ? `${scope}: ` : '';
+  return {
+    school_or_daycare: z
+      .boolean()
+      .optional()
+      .describe(
+        `${prefix}Exact reported school/daycare indicator: true selects Y and false N; unknown source indicators match neither.`,
+      ),
+    population_min: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(`${prefix}Inclusive minimum reported population.`),
+    population_max: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        `${prefix}Inclusive maximum reported population; unknown populations do not match.`,
+      ),
+    source: optionalText(`${prefix}Exact PRIMARY_SOURCE_CODE: GW, GWP, SW, SWP, GU or GUP.`),
+    system_type: optionalText(`${prefix}Exact system type such as CWS, NTNCWS or TNCWS.`),
+  };
+}
 /** Analytical interval selectors use inclusive source calendar-date overlap. */
 export const dateFields = {
   date_from: optionalText(
@@ -76,10 +116,11 @@ function normalizeState(value: string): string {
   if (!state) throw validationError('Unknown state or territory.', { reason: 'invalid_selector' });
   return state;
 }
-/** The selection a continuation binds: every input except paging and capability fields. */
+/** The selection a continuation binds: every defined input except paging and capability fields. */
 export function selectionFilters(input: Record<string, unknown>): Record<string, unknown> {
   const result = { ...input };
   for (const name of ['cursor', 'limit', 'stage_max_rows', 'canvas_id']) delete result[name];
+  for (const [name, value] of Object.entries(result)) if (value === undefined) delete result[name];
   return result;
 }
 /** Normalize selectors; literal name, county, facility-ID and action-code punctuation is filtered locally. */
@@ -137,6 +178,14 @@ export function normalizeSelectors(input: Record<string, unknown>): Record<strin
     result.date_from > result.date_to
   )
     throw validationError('date_from must not follow date_to.', { reason: 'invalid_selector' });
+  if (
+    typeof result.population_min === 'number' &&
+    typeof result.population_max === 'number' &&
+    result.population_min > result.population_max
+  )
+    throw validationError('population_min must not exceed population_max.', {
+      reason: 'invalid_selector',
+    });
   for (const key of [
     'contaminant',
     'category',

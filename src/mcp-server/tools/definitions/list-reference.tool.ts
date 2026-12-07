@@ -73,7 +73,7 @@ export const listReferenceTool = tool('sdwis_list_reference', {
       code: JsonRpcErrorCode.Timeout,
       retryable: true,
       thrownBy: 'service',
-      when: 'The EPA endpoint returned HTTP 408.',
+      when: 'The EPA endpoint returned HTTP 408 or source work exceeded the 45-second budget.',
       recovery: 'Retry the source tool with narrower selectors or try again later.',
     },
     {
@@ -115,7 +115,7 @@ export const listReferenceTool = tool('sdwis_list_reference', {
       'ref_code_value',
       { ...input, ...(type ? { value_type: type } : {}) },
       ctx,
-      type ? undefined : bundledReference(input.topic),
+      type || input.cursor ? undefined : bundledReference(input.topic),
     );
   },
   format: formatSource,
