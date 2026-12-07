@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-07
+
+Share a 45-second work budget with fact checkpointing, add state-mode violation cohort filters, release finished selection slots immediately, lift the 8-canvas cap, and enable opt-in usage reports.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-21 · ⚠️ Breaking
 
 Find reported water buyers by seller PWSID and reuse completed geographic membership across EPA analyses.
