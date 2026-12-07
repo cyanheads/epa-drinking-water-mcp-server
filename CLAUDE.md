@@ -2,7 +2,7 @@
 
 **Server:** epa-drinking-water-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 
 Read `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` for framework APIs. Read `docs/design.md` before changing source contracts. Run `bun run list-skills` and read the matching `framework-skills/<skill>/SKILL.md` before task work.
@@ -64,16 +64,16 @@ return produceSource(
 - State means reported legal-entity state, county means served membership, and UCMR service ZIP is not sample location.
 - Violations use compliance-period overlap; LCR uses sample-period overlap; enforcement uses enforcement date; UCMR uses collection date. Known endpoints can prove interval overlap; indeterminate overlap is excluded without inferring missing endpoints.
 - Every `limit` defaults to 10 with a cap of 500 whole rows (tables for describe). `SDWIS_CLAMP_LIMITS=true` clamps over-cap requests with a notice, one log and one counter increment; false advertises and enforces `maximum:500`. Source `stage_max_rows` defaults to 5000 and clamps at 25000.
-- Follow exact continuations with unchanged selectors, including membership pages with no items. `source_complete` remains conservative after earlier pages; `has_more:false` does not imply the current output contains the entire selection.
-- Ready pages return `min(limit, available rows)` without byte-based cuts; bounded source work can return shorter checkpoint pages. Reject legacy text-recovery inputs. Profile summary remains a separate `system` with empty `items` and `returned:0`.
-- Names are literal case-insensitive substrings; counties are normalized exact matches. Push only grammar-safe predicates to DMAP, then apply complete selectors locally before buffering or membership insertion. Load label dictionaries by `value_type` alone to exhaustion into the one-hour cache.
+- Follow exact continuations with unchanged selectors, including membership pages with no items. `source_complete` remains conservative after earlier pages; `has_more:false` does not imply the current output contains the entire selection. Finished selections (`!has_more` or completed membership) and failed first calls release their live-selection slots immediately; multi-page SDWIS final-cursor replays live in a separate bounded evictable map outside the 100-slot cap.
+- Ready pages return `min(limit, available rows)` without byte-based cuts; bounded source work can return shorter checkpoint pages. Reject legacy text-recovery inputs. Profile summary remains a separate `system` with empty `items` and `returned:0`; bundled reference topics emit `consistency: bundled_reference` without the SDWIS caveat, and post-load UCMR reference retains `PFAS` and the labeled lithium row.
+- Names are literal case-insensitive substrings; counties are normalized exact matches. Push only grammar-safe predicates (including `lessThanEqual` for `population_max`) to DMAP, then apply complete selectors locally before buffering or membership insertion. State-mode violations (`sdwis_get_violations` and `sdwis_search_contaminants` `dataset: violations`) accept `system_type`, `population_min`, `population_max`, `source`, and `school_or_daycare`, applied across state inventory, county confirmation, and membership cache keys. Load label dictionaries by `value_type` alone to exhaustion into the one-hour cache.
 - Facilities use `(pwsid, facility_id)` and remain separate from UCMR facility identifiers. Preserve school/daycare and wholesaler source indicators; the discovery school selector matches only reported Y/N values.
-- Enforcement actions accept PWSID or reported-state/county membership; associations and violation-ID filters require PWSID and retain any supplied geographic intersection.
-- Source calls share a 45-second work budget; membership scans checkpoint before the deadline and resume at the last committed page. Cold UCMR acquisition may need a 180-second client timeout.
+- Enforcement actions accept PWSID or reported-state/county membership; associations and violation-ID filters require PWSID and retain any supplied geographic intersection. Cold association reads can hit `upstream_timeout`; recovery points to retrying later or reading `section: actions` without `violation_id` using `latest_enforcement_id`/`rtc_enforcement_id`.
+- Source calls share one 45-second deadline per call without wrapping `ctx.signal`; membership, companion, and fact reads checkpoint at the 5-second reserve once at least one page commits (skipping staging on incomplete zero-row checkpoints). Zero-page budget expiry and the 180-second UCMR acquisition ceiling fail with retryable `upstream_timeout`, while caller cancellation stays `RequestCancelled`. Cold UCMR acquisition may need a 180-second client timeout.
 
 ## DataCanvas and packaging
 
-`CANVAS_PROVIDER_TYPE=none` is the default. npm/Docker can enable `duckdb`. SQL retention honors `CANVAS_DEFAULT_ROW_LIMIT` (framework default 10000) up to the server maximum 25000. Per-engine `CANVAS_DEFAULT_MEMORY_LIMIT_MB` defaults to 512 and may not exceed 512.
+`CANVAS_PROVIDER_TYPE=none` is the default. npm/Docker can enable `duckdb`. SQL retention honors `CANVAS_DEFAULT_ROW_LIMIT` (framework default 10000) up to the server maximum 25000. Per-engine `CANVAS_DEFAULT_MEMORY_LIMIT_MB` defaults to 512 and may not exceed 512. Canvas count follows framework `CANVAS_MAX_CANVASES_PER_TENANT` (no server-side 8-canvas cap), staged tables use a 3-hour per-table TTL, and single-page SQL queries (`has_more: false` without a cursor) skip the 16-entry query continuation cache.
 
 Staging is explicit (`stage:true`), bounded, and capability-scoped. Query completeness conservatively inherits every live partition. `selection_coverage` separately reports complete source chains and required companions; it never claims SQL lineage. SQL uses framework read-only/file/network/system-catalog gates; do not add a parallel SQL parser. Query continuations read immutable retained results and coverage snapshots.
 

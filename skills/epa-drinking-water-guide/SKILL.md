@@ -4,7 +4,7 @@ description: Investigate EPA water-system records and analyze contaminant eviden
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -14,7 +14,7 @@ Use this keyless server for public-system research and historical EPA evidence. 
 ## Identifiers
 
 - Resolve a utility name through `sdwis_search_water_systems`; retain the returned PWSID for profile and evidence calls.
-- Take `violation_id` from `sdwis_get_violations`, then keep its PWSID when retrieving related enforcement. Association rows connect composite PWSID/violation/action keys; bare IDs are not global keys.
+- Take `violation_id` from `sdwis_get_violations`, then keep its PWSID when retrieving related enforcement. Association rows connect composite PWSID/violation/action keys; bare IDs are not global keys. Violation rows also carry `latest_enforcement_id` and `rtc_enforcement_id`, which match `enforcement_id` in `sdwis_get_enforcement_actions` without reading the association table.
 - Resolve a SDWIS `facility_id` from treatment or violation rows through the facilities section of `sdwis_get_system_profile` for the same PWSID. SDWIS and UCMR facility identifiers are separate namespaces.
 - Take canvas capabilities from explicit staging results and table names from `sdwis_dataframe_describe`. Retain the selection identity and partition metadata with each table.
 
@@ -29,7 +29,7 @@ Use this keyless server for public-system research and historical EPA evidence. 
 
 ## Core chain
 
-For a utility investigation, resolve the system, inspect its profile, and retrieve the relevant historical evidence. To trace a violation, pass its PWSID and violation ID to `sdwis_get_enforcement_actions`. Retrieve association rows separately when reconstructing action-to-violation links; an action date filter does not define the association selection.
+For a utility investigation, resolve the system, inspect its profile, and retrieve the relevant historical evidence. To trace a violation quickly, match `latest_enforcement_id` or `rtc_enforcement_id` from `sdwis_get_violations` against `section: "actions"` in `sdwis_get_enforcement_actions` for the same PWSID without passing `violation_id`. Cold EPA reads of the association table (`section: "associations"` or filtering actions by `violation_id`) can take minutes and exceed the 45-second work budget, though retrying later can succeed; use them when you need intermediate action links or snapshot-quarter fields beyond latest and return-to-compliance actions. An action date filter does not define the association selection.
 
 When a treatment or violation references a facility, inspect that system's facilities section before attributing the record to a named source or treatment plant. A UCMR facility with a similar name or ID is not a verified cross-dataset match.
 
