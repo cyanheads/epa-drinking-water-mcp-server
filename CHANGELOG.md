@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-13
+
+Derive the 250-table canvas cap, split capacity refusals, extend state-mode cohort filters to enforcement and LCR, report violation_enf_assoc quarter provenance with priority pacing, preserve violation system attributes, and expand empty-selector diagnostics.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-07
 
 Share a 45-second work budget with fact checkpointing, add state-mode violation cohort filters, release finished selection slots immediately, lift the 8-canvas cap, and enable opt-in usage reports.
