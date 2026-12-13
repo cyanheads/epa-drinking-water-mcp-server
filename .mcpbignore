@@ -27,6 +27,7 @@ __MACOSX/
 /scripts/
 /docs/
 /.cache/
+/.tsbuildinfo*
 /.github/
 /.vscode/
 /logs/
