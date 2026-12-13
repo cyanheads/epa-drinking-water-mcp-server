@@ -64,6 +64,7 @@ The published [caller guide](./skills/epa-drinking-water-guide/SKILL.md) covers 
 - `seller_pwsid` finds distinct buyers whose facility records name the seller. Inactive facility connections count. The `activity` filter applies to the buyer system.
 - `activity` defaults to `active`; choose `inactive` or `all` explicitly. State means reported legal-entity state; county means county served, and neither establishes complete physical service boundaries
 - `school_or_daycare:true` selects reported `Y`, false selects `N`; unknown indicators match neither. Discovery and profile summaries preserve school/daycare and wholesaler source indicators; this is not an inventory of every school receiving public water
+- Completed empty selections check supplied `system_type` and `source` values against EPA's live `PWS_TYPE_CODE` and `PRIMARY_SOURCE_CODE` dictionaries (keeping codes open and case-insensitive; `sdwis_list_reference` `topic: "sources"` lists datasets, not `PRIMARY_SOURCE_CODE`)
 
 ---
 
@@ -78,7 +79,7 @@ The published [caller guide](./skills/epa-drinking-water-guide/SKILL.md) covers 
 ### `sdwis_get_violations` <sub>tool</sub>
 
 - Require `pwsid` or `state`; optional `county`, `contaminant`, `category`, `health_based`, `compliance_status`, and state-mode system cohort filters (`system_type`, `population_min`, `population_max`, `source`, `school_or_daycare`)
-- Violation rows pair compliance status and rule codes with EPA labels. For example, select `R` for Returned to Compliance. A completed empty selection can identify a supplied code missing from the EPA dictionary.
+- Violation rows pair compliance status and rule codes with EPA labels (for example, select `R` for Returned to Compliance) and include nullable `primary_source_code` and `pws_type_code` as repeated water-system attributes from EPA DMAP (not properties of the violation; no derived `*_label` columns). A completed empty selection checks supplied open code selectors (`contaminant`, `category`, `compliance_status`, `system_type`, `source`) against EPA's live dictionaries.
 - Inclusive `date_from` / `date_to` select compliance-period overlap; a known endpoint can prove overlap despite a missing endpoint. Indeterminate periods are excluded with a count of affected rows examined during the call. Monitoring/reporting violations may lack concentrations
 - `contaminant:lead` selects `1030` and Lead and Copper Rule code `5000`, including copper and monitoring records; either exact code selects only itself
 - `stage:true` requests a partition; `stage_max_rows` defaults to 5,000 and clamps at 25,000. Supply a held `canvas_id` to add another partition
@@ -87,17 +88,17 @@ The published [caller guide](./skills/epa-drinking-water-guide/SKILL.md) covers 
 
 ### `sdwis_search_contaminants` <sub>tool</sub>
 
-- Require `dataset` (`violations`, `lcr`, or `ucmr5`) and `pwsid` or `state`; UCMR also accepts `zip` alone without SDWIS membership requests. Additional selectors intersect; county still requires state. `dataset: violations` accepts state-mode system cohort filters (`system_type`, `population_min`, `population_max`, `source`, `school_or_daycare`). Optional contaminant and inclusive dates select compliance periods, LCR sample periods, or UCMR collection dates respectively
-- LCR lead/copper select PB90/CU90 summaries, not household samples. UCMR `PFAS` covers 29 analytes; lithium is separate. `zip` and `detected_only` are UCMR-only; service ZIP is not sample location, and censored values remain unknown below reporting limits
+- Require `dataset` (`violations`, `lcr`, or `ucmr5`) and `pwsid` or `state`; UCMR also accepts `zip` alone without SDWIS membership requests. Additional selectors intersect; county still requires state. `dataset: "violations"` and `dataset: "lcr"` accept state-mode system cohort filters (`system_type`, `population_min`, `population_max`, `source`, `school_or_daycare`, all activities included; disallowed with `pwsid`, missing `state`, or `dataset: "ucmr5"`). Optional contaminant and inclusive dates select compliance periods, LCR sample periods, or UCMR collection dates respectively
+- Violation rows include nullable `primary_source_code` and `pws_type_code` as repeated water-system attributes from EPA DMAP (not properties of the violation). Completed empty SDWIS selections check supplied open code selectors (`system_type`, `source`, and violation selectors for `dataset: "violations"`) against EPA's live dictionaries. LCR lead/copper select PB90/CU90 summaries, not household samples. UCMR `PFAS` covers 29 analytes; lithium is separate. `zip` and `detected_only` are UCMR-only; service ZIP is not sample location, and censored values remain unknown below reporting limits
 - Supports `stage`, `canvas_id`, and `stage_max_rows` (5,000 default, 25,000 maximum). Cold UCMR calls may need a 180-second client timeout; broad `state`/`county` scopes resolve reported-state membership through resumable pages before returning occurrence rows
 
 ---
 
 ### `sdwis_get_enforcement_actions` <sub>tool</sub>
 
-- Actions require `pwsid` or reported legal-entity `state`, with optional state-qualified `county`; geographic membership resolves before action retrieval. `section:associations` and any `violation_id` filter require `pwsid`; supplied geography still intersects that system
+- Actions require `pwsid` or reported legal-entity `state`, with optional state-qualified `county` and state-mode system cohort filters (`system_type`, `population_min`, `population_max`, `source`, `school_or_daycare`; `section: "actions"` without `violation_id` only, all activities included); geographic membership resolves before action retrieval. `section: "associations"` and any `violation_id` filter require `pwsid`; supplied geography still intersects that system
 - `action_type`, `originator`, and inclusive enforcement-date filters apply only to actions. Associations page separately; cold EPA association reads can exceed the 45-second budget (`upstream_timeout`) — retry later, or read `section: "actions"` without `violation_id` and match `latest_enforcement_id` / `rtc_enforcement_id` from `sdwis_get_violations`. Source action text does not imply a federal order or monetary penalty
-- Action types match the complete published code exactly and case-insensitively, including punctuation; missing dictionary labels remain null
+- Action types match the complete published code exactly and case-insensitively, including punctuation; missing dictionary labels remain null. Completed empty selections check supplied `action_type`, `originator`, `system_type`, and `source` values against EPA's live dictionaries.
 - `originator_label` gives EPA’s description of the action’s `originator_code`.
 - Supports `stage`, `canvas_id`, and `stage_max_rows` (5,000 default, 25,000 maximum)
 
@@ -134,15 +135,15 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 EPA-specific:
 
-- Keyless SDWIS reads over EPA DMAP, paced at one request per second, with every returned row rechecked against the requested predicates
+- Keyless SDWIS reads over EPA DMAP, paced at one request per second with priority-aware admission (optional quarter and empty-selector diagnostic probes yield to required reads), and every returned row rechecked against the requested predicates
 - Contact-free inventory and service membership; source codes kept alongside EPA dictionary labels, which stay null when EPA has none
-- Geographic analyses can reuse completed reported-state or state-and-county membership for one hour. A notice dates the reused membership. Each selection retrieves its own fact rows.
+- Geographic analyses can reuse completed reported-state or state-and-county membership (including state-mode cohort filters) for one hour across violations, enforcement actions, and LCR. A notice dates the reused membership. Each selection retrieves its own fact rows.
 - Quarterly SDWIS records, LCR summaries, and limited-participation UCMR 5 monitoring kept distinct; empty results establish neither current compliance, tap-water safety, nor contaminant absence
 - UCMR 5 archive downloaded and indexed once per published revision on first use; censored results keep a null value with the reporting limit
 
 Agent-friendly output:
 
-- Provenance — `effective_filters`, source URL, `retrieved_at`, publication/HTTP validators when available, and interpretation caveats; source dates keep their calendar day, with non-midnight timestamps in a `_raw` field
+- Provenance — `effective_filters`, source URL, `retrieved_at`, publication/HTTP validators when available, optional `violation_enf_assoc_quarter` (e.g., `"2026Q3"`) on live SDWIS DMAP outputs and staged lineage reflecting only `sdwis.violation_enf_assoc`'s `submissionyearquarter` (not dating other SDWIS DMAP tables; reused from association reads or probed hourly, omitted with a notice if unavailable, and omitted on bundled reference topics and UCMR 5), and interpretation caveats; source dates keep their calendar day, with non-midnight timestamps in a `_raw` field
 - Completeness — `source_complete:false` can stay false with `has_more:false` once earlier rows went to other pages or partitions; aggregation does not restore it
 - Source coverage — `selection_partition` identifies a retrieval and its delivered partition; canvas `selection_coverage` distinguishes a fully staged chain from missing, dropped, or expired partitions and companions
 - Whole-record paging — every `limit` defaults to 10 with a cap of 500. Ready pages return the requested number of available whole rows; bounded source work can checkpoint earlier. Follow `next_cursor` with unchanged selectors, including empty `phase:membership` pages; finished selections release their live slots immediately, and continuable source cursors expire after 15 idle minutes
@@ -179,7 +180,7 @@ For other MCP clients, add this stdio configuration:
 }
 ```
 
-For SQL staging, add `"CANVAS_PROVIDER_TYPE": "duckdb"` to `env` (Docker: `-e CANVAS_PROVIDER_TYPE=duckdb`), call a source tool with `stage:true`, and pass the returned `dataset.canvas_id` to `sdwis_dataframe_describe` and `sdwis_dataframe_query`. The Claude Desktop bundle fixes `CANVAS_PROVIDER_TYPE=none`; staging there returns `canvas_disabled`.
+For SQL staging, add `"CANVAS_PROVIDER_TYPE": "duckdb"` to `env` (Docker: `-e CANVAS_PROVIDER_TYPE=duckdb`), call a source tool with `stage:true`, and pass the returned `dataset.canvas_id` to `sdwis_dataframe_describe` and `sdwis_dataframe_query`. Each canvas holds up to 250 staged tables and 250,000 staged rows; table-cap and row-cap refusals return non-retryable `canvas_capacity_exhausted` with recovery guidance (query staged tables, omit `canvas_id` for a new canvas, narrow the selection or lower `stage_max_rows`, or drop a table when `SDWIS_DATAFRAME_DROP_ENABLED=true`). The Claude Desktop bundle fixes `CANVAS_PROVIDER_TYPE=none`; staging there returns `canvas_disabled`.
 
 For Streamable HTTP, set the transport and start the server:
 

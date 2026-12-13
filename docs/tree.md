@@ -1,6 +1,6 @@
 # epa-drinking-water-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 17:10:20
+Generated on: 2026-12-13 17:55:07
 
 ```text
 epa-drinking-water-mcp-server/
@@ -237,6 +237,7 @@ epa-drinking-water-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
