@@ -38,9 +38,17 @@ export interface SourcePage {
   rows: PublicRow[];
   url: string;
 }
+/** Admission priority for shared EPA DMAP pacing. */
+export type DmapPriority = 'required' | 'optional';
+/** Optional admission controls for `readPage`. */
+export interface ReadPageOptions {
+  priority?: DmapPriority;
+}
 const origin = 'https://data.epa.gov';
+const QUARTER_PROBE_PATH = '/dmapservice/sdwis.violation_enf_assoc/1:1/json';
 let nextStart = 0;
 let active = 0;
+let pendingRequired = 0;
 
 /** DMAP parses decoded values; substring operators also interpret underscores as wildcards. */
 function safeCharacter(code: number, operator: Operator): boolean {
@@ -171,6 +179,77 @@ function matches(row: PublicRow, predicate: Predicate): boolean {
 export function matchesPredicates(row: PublicRow, predicates: Predicate[]): boolean {
   return predicates.every((predicate) => matches(row, predicate));
 }
+/** Acquire one paced DMAP slot; optional work yields to waiting or active required calls. */
+async function acquireDmapSlot(priority: DmapPriority, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  if (priority === 'required') {
+    pendingRequired++;
+    try {
+      while (active >= 2 || Date.now() < nextStart)
+        await wait(Math.max(1, nextStart - Date.now(), active >= 2 ? 25 : 0), signal);
+      nextStart = Date.now() + 1000;
+      active++;
+    } finally {
+      pendingRequired--;
+    }
+    return;
+  }
+  while (pendingRequired > 0 || active >= 1 || Date.now() < nextStart)
+    await wait(
+      Math.max(1, nextStart - Date.now(), pendingRequired > 0 || active >= 1 ? 25 : 0),
+      signal,
+    );
+  nextStart = Date.now() + 1000;
+  active++;
+}
+/** Extract the first non-empty `submissionyearquarter` value from validated DMAP rows. */
+export function extractSubmissionQuarter(rows: readonly PublicRow[]): string | undefined {
+  for (const row of rows) {
+    const value = row.submissionyearquarter;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return undefined;
+}
+/** Read one unsorted `sdwis.violation_enf_assoc` row at optional priority with a single bounded attempt. */
+export async function readViolationEnfAssocQuarter(
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const url = new URL(QUARTER_PROBE_PATH, origin);
+  await acquireDmapSlot('optional', signal);
+  let text: string;
+  try {
+    const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+    const response = await fetch(url, { signal: attemptSignal, redirect: 'manual' });
+    if (!response.ok) {
+      await discardEpaBody(response, signal);
+      throw await epaHttpError(response, 'DMAP');
+    }
+    text = await response.text();
+    attemptSignal.throwIfAborted();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof McpError) throw error;
+    throw serviceUnavailable(
+      'EPA DMAP violation_enf_assoc quarter probe failed.',
+      { reason: 'upstream_unavailable', retryable: true },
+      { cause: error },
+    );
+  } finally {
+    active--;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw serviceUnavailable('EPA returned invalid JSON.', {
+      reason: 'upstream_contract_changed',
+    });
+  }
+  return extractSubmissionQuarter(parseRows('violation_enf_assoc', raw));
+}
 /** Read one sorted, one-based inclusive page; retry only transport/transient status failures. */
 export async function readPage(
   table: Table,
@@ -178,15 +257,13 @@ export async function readPage(
   first: number,
   size: number,
   signal: AbortSignal,
+  options?: ReadPageOptions,
 ): Promise<SourcePage> {
   const url = dmapUrl(table, predicates, first, size);
+  const priority = options?.priority ?? 'required';
   let lastFailure: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
-    signal.throwIfAborted();
-    while (active >= 2 || Date.now() < nextStart)
-      await wait(Math.max(1, nextStart - Date.now(), active >= 2 ? 25 : 0), signal);
-    nextStart = Date.now() + 1000;
-    active++;
+    await acquireDmapSlot(priority, signal);
     let text: string;
     let response: Response | undefined;
     let retryAfterMs = 0;

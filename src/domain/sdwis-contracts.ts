@@ -104,6 +104,8 @@ export const tableSchemas = {
     severity_ind_cnt: number,
     public_notification_tier: number,
     population_served_count: number,
+    primary_source_code: text,
+    pws_type_code: text,
   }),
   enforcement_action: z.object({
     ...base,

@@ -20,10 +20,12 @@ import { type PublicRow, sortColumns, type Table } from '@/domain/sdwis-contract
 import { normalizeSelectors, selectionFilters, systemFilterKeys } from '@/domain/source-inputs.js';
 import type { SourceOutput } from '@/domain/source-output.js';
 import {
+  extractSubmissionQuarter,
   matchesPredicates,
   type Predicate,
   pushdownPredicates,
   readPage,
+  readViolationEnfAssocQuarter,
   type SourcePage,
 } from './sdwis-client.js';
 import { emptySelectorNotices, enrichLabels } from './sdwis-code-labels.js';
@@ -107,13 +109,27 @@ const CHECKPOINT_RESERVE_MS = 5000;
 const EMPTY_STAGE_RESERVE_MS = 5000;
 const FINISHED_REPLAY_MAX_ENTRIES = 100;
 const FINISHED_REPLAY_MAX_BYTES = 16 * 1024 * 1024;
-const PAGE_SIZE = 1000;
+/** Records per EPA DMAP page; also the smallest unit a checkpoint commits. */
+export const PAGE_SIZE = 1000;
 /** PWSIDs per `pwsid in (...)` fact query. */
 const BATCH_SIZE = 50;
 /** PWSIDs per DMAP legal-entity confirmation request. */
 const CONFIRM_BATCH_SIZE = 200;
 const MEMBERSHIP_TTL_MS = 3600000;
 const MEMBERSHIP_CACHE_SIZE = 32;
+const QUARTER_TTL_MS = 3600000;
+const QUARTER_PROBE_TIMEOUT_MS = 5000;
+const QUARTER_UNAVAILABLE_NOTICE =
+  'Could not read EPA DMAP violation_enf_assoc submission quarter; provenance.violation_enf_assoc_quarter is omitted.';
+interface CachedQuarter {
+  expiresAtMs: number;
+  quarter: string;
+}
+interface ActiveQuarterProbe {
+  controller: AbortController;
+  promise: Promise<string | undefined>;
+  waiters: number;
+}
 interface FinishedReplay {
   bytes: number;
   fingerprint: string;
@@ -159,6 +175,86 @@ const jobs = new Map<string, Job>();
 const finishedReplays = new Map<string, FinishedReplay>();
 let finishedReplayBytes = 0;
 const completedMemberships = new Map<string, { ids: string[]; retrievedAtMs: number }>();
+let cachedQuarter: CachedQuarter | undefined;
+let activeQuarterProbe: ActiveQuarterProbe | undefined;
+
+function rememberQuarter(quarter: string | undefined): string | undefined {
+  if (!quarter) return undefined;
+  cachedQuarter = { quarter, expiresAtMs: Date.now() + QUARTER_TTL_MS };
+  return quarter;
+}
+function getCachedQuarter(): string | undefined {
+  if (!cachedQuarter) return undefined;
+  if (Date.now() >= cachedQuarter.expiresAtMs) {
+    cachedQuarter = undefined;
+    return undefined;
+  }
+  return cachedQuarter.quarter;
+}
+function waitFor<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (cause: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(cause);
+      },
+    );
+  });
+}
+/** Resolve the cached or coalesced `violation_enf_assoc` quarter without failing the caller. */
+async function resolveViolationEnfAssocQuarter(
+  callerSignal: AbortSignal,
+  probeBudgetMs: number,
+): Promise<string | undefined> {
+  callerSignal.throwIfAborted();
+  const cached = getCachedQuarter();
+  if (cached) return cached;
+  if (probeBudgetMs <= 0) return undefined;
+  if (!activeQuarterProbe) {
+    const controller = new AbortController();
+    const probe: ActiveQuarterProbe = {
+      controller,
+      waiters: 0,
+      promise: Promise.resolve(undefined),
+    };
+    activeQuarterProbe = probe;
+    probe.promise = readViolationEnfAssocQuarter(controller.signal)
+      .then((quarter) => rememberQuarter(quarter))
+      .finally(() => {
+        if (activeQuarterProbe === probe) activeQuarterProbe = undefined;
+      });
+  }
+  const probe = activeQuarterProbe;
+  probe.waiters++;
+  const budgetController = new AbortController();
+  const budgetTimer = setTimeout(
+    () => budgetController.abort(new DOMException('Quarter probe budget reached.', 'TimeoutError')),
+    probeBudgetMs,
+  );
+  const waitSignal = AbortSignal.any([callerSignal, budgetController.signal]);
+  try {
+    return await waitFor(probe.promise, waitSignal);
+  } catch {
+    callerSignal.throwIfAborted();
+    return undefined;
+  } finally {
+    clearTimeout(budgetTimer);
+    probe.waiters--;
+    if (probe.waiters === 0 && activeQuarterProbe === probe) {
+      activeQuarterProbe = undefined;
+      probe.controller.abort(new DOMException('No quarter probe callers remain.', 'AbortError'));
+      // Observe cleanup settlement so an aborted optional probe never leaves a floating request.
+      await Promise.allSettled([probe.promise]);
+    }
+  }
+}
 
 function isDeadlineAbort(error: unknown, deadlineSignal: AbortSignal): boolean {
   return (
@@ -546,6 +642,7 @@ function retain(job: Job, table: Table, page: SourcePage): void {
     ...(page.last_modified ? { last_modified: page.last_modified } : {}),
   });
   job.provenance = page;
+  if (table === 'violation_enf_assoc') rememberQuarter(extractSubmissionQuarter(page.rows));
 }
 /** Acquire source rows with scan checkpoints and a shared deadline, preserving pending rows exactly. */
 async function advance(
@@ -799,7 +896,7 @@ function outputPhase(job: Job): SourceOutput['phase'] {
 function membershipReuseNotice(retrievedAt: string): string {
   return `Reused reported geographic membership retrieved at ${retrievedAt}.`;
 }
-function provenance(job: Job): SourceOutput['provenance'] {
+function provenance(job: Job, quarter?: string): SourceOutput['provenance'] {
   if (job.bundledProvenance)
     return {
       source: job.bundledProvenance.source,
@@ -815,6 +912,7 @@ function provenance(job: Job): SourceOutput['provenance'] {
     retrieved_at: job.provenance?.retrieved_at ?? new Date().toISOString(),
     ...(job.provenance?.etag ? { etag: job.provenance.etag } : {}),
     ...(job.provenance?.last_modified ? { last_modified: job.provenance.last_modified } : {}),
+    ...(quarter ? { violation_enf_assoc_quarter: quarter } : {}),
     consistency: 'quarterly_non_atomic',
     caveats: [
       caveat,
@@ -1023,6 +1121,13 @@ export async function produceSource(
         clearTimeout(diagnosticTimer);
       }
     }
+    let quarter: string | undefined;
+    if (!job.bundledProvenance) {
+      const probeDeadline = normalized.stage ? deadlineMs - EMPTY_STAGE_RESERVE_MS : deadlineMs;
+      const probeBudgetMs = Math.min(QUARTER_PROBE_TIMEOUT_MS, probeDeadline - Date.now());
+      quarter = await resolveViolationEnfAssocQuarter(ctx.signal, probeBudgetMs);
+      if (!quarter) notices.push(QUARTER_UNAVAILABLE_NOTICE);
+    }
     const staged =
       normalized.stage &&
       outputPhase(job) !== 'membership' &&
@@ -1052,7 +1157,7 @@ export async function produceSource(
       result.has_more || (staged !== undefined && staged.length > result.items.length);
     if (result.has_more) result.next_cursor = sign(job);
     else delete result.next_cursor;
-    result.provenance = provenance(job);
+    result.provenance = provenance(job, quarter);
     if (staged && stageProducer) {
       const stage = stageProducer;
       const partitionOutput = { ...result, items: staged, returned: staged.length };

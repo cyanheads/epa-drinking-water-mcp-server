@@ -24,6 +24,12 @@ const provenanceSchema = z
       .string()
       .optional()
       .describe('Publisher release label, distinct from HTTP modification and observation dates.'),
+    violation_enf_assoc_quarter: z
+      .string()
+      .optional()
+      .describe(
+        'EPA DMAP sdwis.violation_enf_assoc submissionyearquarter (for example "2026Q3") when available; reflects only violation_enf_assoc and does not date other SDWIS DMAP tables.',
+      ),
     etag: z.string().optional().describe('HTTP entity validator when provided.'),
     consistency: z.string().describe('Publication consistency limitation.'),
     caveats: z.array(z.string()).describe('Interpretation and coverage limitations.'),

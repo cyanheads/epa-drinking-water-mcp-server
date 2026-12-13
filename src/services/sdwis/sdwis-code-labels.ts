@@ -6,8 +6,8 @@ import {
   serviceUnavailable,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { PublicRow, Table } from '@/domain/sdwis-contracts.js';
-import { labelColumns, labelField } from '@/domain/sdwis-label-columns.js';
-import { readPage, type SourcePage } from './sdwis-client.js';
+import { diagnosticSelectors, labelColumns, labelField } from '@/domain/sdwis-label-columns.js';
+import { type DmapPriority, readPage, type SourcePage } from './sdwis-client.js';
 
 const PAGE_SIZE = 1000;
 const TTL_MS = 3600000;
@@ -18,7 +18,11 @@ interface Dictionary {
 }
 const codeLabels = new Map<string, Dictionary>();
 
-async function loadDictionary(valueType: string, signal: AbortSignal) {
+async function loadDictionary(
+  valueType: string,
+  signal: AbortSignal,
+  priority: DmapPriority = 'required',
+) {
   signal.throwIfAborted();
   const cached = codeLabels.get(valueType);
   if (cached && cached.expires >= Date.now()) return { dictionary: cached, pages: 0 };
@@ -34,6 +38,7 @@ async function loadDictionary(valueType: string, signal: AbortSignal) {
       offset,
       PAGE_SIZE,
       signal,
+      { priority },
     );
     pages++;
     if (
@@ -104,12 +109,11 @@ export async function emptySelectorNotices(
   callerSignal: AbortSignal,
 ): Promise<string[]> {
   const notices: string[] = [];
-  for (const [, valueType, selector] of labelColumns[table] ?? []) {
-    if (!selector) continue;
+  for (const [selector, valueType] of diagnosticSelectors[table] ?? []) {
     const value = filters[selector];
     if (typeof value !== 'string') continue;
     try {
-      const { dictionary } = await loadDictionary(valueType, signal);
+      const { dictionary } = await loadDictionary(valueType, signal, 'optional');
       for (const code of selector === 'contaminant' ? value.split(',') : [value]) {
         if (dictionary.codes.has(code.toUpperCase())) continue;
         notices.push(

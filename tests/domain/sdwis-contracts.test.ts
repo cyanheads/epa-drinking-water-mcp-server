@@ -122,4 +122,64 @@ describe('SDWIS public contracts', () => {
         expect.objectContaining({ data: { reason: 'upstream_contract_changed' } }),
       );
   });
+  it('keeps primary_source_code and pws_type_code (including nulls) on violation rows while stripping unprojected fields', () => {
+    // Live-captured DMAP rows: MS0250008 v7100102 (SW/CWS), NY1120111 v8 (null/CWS, activity N), OH2599912 v106 (null/CWS, activity I).
+    const parsed = parseRows('violation', [
+      {
+        pwsid: 'MS0250008',
+        violation_id: '7100102',
+        primary_source_code: 'SW',
+        pws_type_code: 'CWS',
+        population_served_count: 189673,
+        pws_activity_code: 'A',
+        pop_cat_5_code: '5',
+        npm_candidate: 'N',
+        epa_region: '04',
+        primacy_agency_code: 'MS',
+        pws_deactivation_date: null,
+      },
+      {
+        pwsid: 'NY1120111',
+        violation_id: '8',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 14,
+        pws_activity_code: 'N',
+        pop_cat_5_code: '1',
+      },
+      {
+        pwsid: 'OH2599912',
+        violation_id: '106',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 1520,
+        pws_activity_code: 'I',
+        pop_cat_5_code: '2',
+      },
+    ]);
+    expect(parsed).toEqual([
+      {
+        pwsid: 'MS0250008',
+        violation_id: '7100102',
+        primary_source_code: 'SW',
+        pws_type_code: 'CWS',
+        population_served_count: 189673,
+      },
+      {
+        pwsid: 'NY1120111',
+        violation_id: '8',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 14,
+      },
+      {
+        pwsid: 'OH2599912',
+        violation_id: '106',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 1520,
+      },
+    ]);
+    expect(sortColumns('violation')).toEqual(['pwsid', 'violation_id']);
+  });
 });

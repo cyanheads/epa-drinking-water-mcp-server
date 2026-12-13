@@ -7,15 +7,23 @@ import * as serverConfig from '@/config/server-config.js';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import { dataframeDropTool } from '@/mcp-server/tools/definitions/dataframe-drop.tool.js';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
+import { getViolationsTool } from '@/mcp-server/tools/definitions/get-violations.tool.js';
 import {
   CANVAS_POINTER,
   getCanvasService,
   initCanvasService,
 } from '@/services/dataframe/canvas-service.js';
+import { setStageProducer } from '@/services/sdwis/drinking-water-service.js';
 import { createUcmrProducer } from '@/services/ucmr5/ucmr5-producer.js';
 import { Ucmr5Service } from '@/services/ucmr5/ucmr5-service.js';
 import { fixture, output } from '../services/dataframe/canvas-fixtures.js';
-import { expectParity } from '../services/sdwis/sdwis-fixtures.js';
+import {
+  expectParity,
+  network,
+  paced,
+  QUARTER_PROBE_PATH,
+  QUARTER_PROBE_ROW,
+} from '../services/sdwis/sdwis-fixtures.js';
 import { archive, occurrence, relations } from '../services/ucmr5/ucmr5-fixtures.js';
 
 let f: ReturnType<typeof fixture>;
@@ -396,11 +404,63 @@ describe('dataframe tool contracts', () => {
         items: [],
         returned: 0,
       });
-      const items = data?.items as { columns: unknown[]; provenance: unknown }[];
+      const items = data?.items as { columns: unknown[]; provenance: Record<string, unknown> }[];
       expect(items.reduce((sum, item) => sum + item.columns.length, 0)).toBe(34);
       expect(items.every((item) => item.provenance !== undefined)).toBe(true);
+      expect(items.every((item) => !('violation_enf_assoc_quarter' in item.provenance))).toBe(true);
     } finally {
       await ucmr.close();
+    }
+  });
+
+  it('carries provenance.violation_enf_assoc_quarter into real staged DuckDB lineage for describe and query on both surfaces', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(new Date('2026-10-25T00:00:00Z'));
+    setStageProducer((partition, ctx) => getCanvasService().stage(partition, ctx));
+    const http = network(
+      [
+        {
+          path: /^\/dmapservice\/sdwis\.violation\//,
+          rows: [{ pwsid: 'MS0250008', violation_id: 'V-100' }],
+        },
+        { path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    try {
+      const stagedRaw = await paced(
+        runToolContract(getViolationsTool, { pwsid: 'MS0250008', stage: true }),
+      );
+      expect(stagedRaw.isError, JSON.stringify(stagedRaw)).not.toBe(true);
+      expectParity(stagedRaw);
+      const staged = z.record(z.string(), z.unknown()).parse(stagedRaw.structuredContent);
+      expect(staged.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+      const dataset = staged.dataset as { canvas_id: string; table_name: string };
+      assert(dataset);
+
+      const described = success(
+        await runToolContract(dataframeDescribeTool, { canvas_id: dataset.canvas_id }),
+      );
+      expect(described.items).toEqual([
+        expect.objectContaining({
+          table_name: dataset.table_name,
+          provenance: expect.objectContaining({ violation_enf_assoc_quarter: '2026Q3' }),
+        }),
+      ]);
+
+      const queried = success(
+        await runToolContract(dataframeQueryTool, {
+          canvas_id: dataset.canvas_id,
+          sql: `SELECT pwsid, violation_id FROM ${dataset.table_name}`,
+        }),
+      );
+      expect(queried.items).toEqual([{ pwsid: 'MS0250008', violation_id: 'V-100' }]);
+      expect(queried.provenance).toEqual([
+        expect.objectContaining({ violation_enf_assoc_quarter: '2026Q3' }),
+      ]);
+      http.verify();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

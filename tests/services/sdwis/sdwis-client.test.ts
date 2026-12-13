@@ -5,7 +5,7 @@
 import process from 'node:process';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { network, paced } from './sdwis-fixtures.js';
+import { network, paced, QUARTER_PROBE_PATH, QUARTER_PROBE_ROW } from './sdwis-fixtures.js';
 
 let client: typeof import('../../../src/services/sdwis/sdwis-client.js');
 let http: ReturnType<typeof network>;
@@ -440,5 +440,271 @@ describe('DMAP network boundary', () => {
     await expect(
       paced(client.readPage('water_system', bounds, 1, 1000, signal())),
     ).rejects.toMatchObject({ data: { reason: 'upstream_contract_changed' } });
+  });
+
+  it('paces required reads at 1 req/s and caps concurrent in-flight required requests at 2', async () => {
+    const started: number[] = [];
+    const resolvers: (() => void)[] = [];
+    vi.stubGlobal('fetch', () => {
+      started.push(Date.now());
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() => resolve(Response.json([{ pwsid: 'WA1234567' }])));
+      });
+    });
+    const first = read();
+    const second = read();
+    const third = read();
+    await Promise.resolve();
+    expect(started).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(started).toHaveLength(2);
+    // While 2 required requests remain in flight, a 3rd waits even after the 1s pacing window.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(started).toHaveLength(2);
+    resolvers.shift()?.();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(started).toHaveLength(3);
+    while (resolvers.length) resolvers.shift()?.();
+    await Promise.all([first, second, third]);
+  });
+
+  it('yields optional DMAP reads to active and waiting required calls while leaving one slot open for required work', async () => {
+    const events: string[] = [];
+    const pending = new Map<string, () => void>();
+    vi.stubGlobal('fetch', (input: string | URL | Request) => {
+      const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      const tag =
+        pathname === QUARTER_PROBE_PATH
+          ? 'optional-probe'
+          : pathname.includes('WA0000001')
+            ? 'req-1'
+            : pathname.includes('WA0000002')
+              ? 'req-2'
+              : 'optional-page';
+      events.push(`${tag}@${Date.now()}`);
+      return new Promise<Response>((resolve) => {
+        pending.set(tag, () =>
+          resolve(
+            Response.json(
+              pathname === QUARTER_PROBE_PATH
+                ? [QUARTER_PROBE_ROW]
+                : [
+                    {
+                      pwsid: pathname.includes('WA0000001')
+                        ? 'WA0000001'
+                        : pathname.includes('WA0000002')
+                          ? 'WA0000002'
+                          : 'WA0000003',
+                    },
+                  ],
+            ),
+          ),
+        );
+      });
+    });
+
+    // 1. Optional call in flight (active=1) never blocks a required call from entering slot #2 once pacing clears.
+    const optProbe = client.readViolationEnfAssocQuarter(signal());
+    await Promise.resolve();
+    expect(events).toEqual(['optional-probe@1792886400000']);
+    const req1 = client.readPage(
+      'water_system',
+      [{ column: 'pwsid', operator: 'equals', value: 'WA0000001' }],
+      1,
+      1,
+      signal(),
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toBe('req-1@1792886401000');
+
+    // 2. While req-1 is still active, a second optional read waits even after pacing clears.
+    pending.get('optional-probe')?.();
+    await optProbe;
+    const optPage = client.readPage(
+      'water_system',
+      [{ column: 'pwsid', operator: 'equals', value: 'WA0000003' }],
+      1,
+      1,
+      signal(),
+      { priority: 'optional' },
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(events).toHaveLength(2);
+
+    // 3. A waiting required call wins the next pacing window ahead of a waiting optional call.
+    const req2 = client.readPage(
+      'water_system',
+      [{ column: 'pwsid', operator: 'equals', value: 'WA0000002' }],
+      1,
+      1,
+      signal(),
+    );
+    await Promise.resolve();
+    expect(events).toHaveLength(3);
+    expect(events[2]).toMatch(/^req-2@/);
+
+    // Release both required calls -> optional read finally proceeds once active=0 and pacing clears.
+    pending.get('req-1')?.();
+    pending.get('req-2')?.();
+    await Promise.all([req1, req2]);
+    await vi.advanceTimersByTimeAsync(1050);
+    expect(events).toHaveLength(4);
+    expect(events[3]).toMatch(/^optional-page@/);
+    pending.get('optional-page')?.();
+    expect((await optPage).rows).toEqual([{ pwsid: 'WA0000003' }]);
+  });
+
+  it('releases pendingRequired when a waiting required call aborts so optional reads are not starved', async () => {
+    const events: string[] = [];
+    const resolvers: (() => void)[] = [];
+    vi.stubGlobal('fetch', (input: string | URL | Request) => {
+      const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      events.push(pathname === QUARTER_PROBE_PATH ? 'optional' : 'required');
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() =>
+          resolve(
+            Response.json(
+              pathname === QUARTER_PROBE_PATH ? [QUARTER_PROBE_ROW] : [{ pwsid: 'WA1234567' }],
+            ),
+          ),
+        );
+      });
+    });
+    const first = read();
+    await Promise.resolve();
+    const abortRequired = new AbortController();
+    const second = read(abortRequired.signal);
+    const opt = client.readViolationEnfAssocQuarter(signal());
+    // Finish first required call while second is waiting on pacing, then abort the waiting required call.
+    resolvers.shift()?.();
+    await first;
+    abortRequired.abort(new DOMException('cancelled', 'AbortError'));
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+    // Now optional probe must advance at the 1s pacing window rather than hanging forever on pendingRequired.
+    await vi.advanceTimersByTimeAsync(1050);
+    expect(events).toEqual(['required', 'optional']);
+    resolvers.shift()?.();
+    expect(await opt).toBe('2026Q3');
+  });
+
+  it('reads unsorted violation_enf_assoc/1:1/json in one bounded attempt without retries', async () => {
+    http = network(
+      [
+        {
+          path: QUARTER_PROBE_PATH,
+          rows: [{ ...QUARTER_PROBE_ROW, phone: 'CONTACT-CANARY' }],
+        },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const quarter = await paced(client.readViolationEnfAssocQuarter(signal()));
+    expect(quarter).toBe('2026Q3');
+    expect(http.calls).toEqual([QUARTER_PROBE_PATH]);
+    http.verify();
+
+    // Empty array, null, and whitespace-only submissionyearquarter return undefined without guessing.
+    for (const rows of [
+      [],
+      [{ ...QUARTER_PROBE_ROW, submissionyearquarter: null }],
+      [{ ...QUARTER_PROBE_ROW, submissionyearquarter: '   ' }],
+    ]) {
+      http = network([{ path: QUARTER_PROBE_PATH, rows }], { allowImplicitQuarterProbe: false });
+      expect(await paced(client.readViolationEnfAssocQuarter(signal()))).toBeUndefined();
+      expect(http.calls).toEqual([QUARTER_PROBE_PATH]);
+      http.verify();
+    }
+
+    // Non-2xx statuses (including normally-retryable 429 and 500) do NOT retry and discard error bodies.
+    for (const [status, reason] of [
+      [404, 'upstream_contract_changed'],
+      [403, 'upstream_forbidden'],
+      [429, 'upstream_rate_limited'],
+      [500, 'upstream_unavailable'],
+    ] as const) {
+      let bodyCancelled = false;
+      http = network(
+        [
+          {
+            path: QUARTER_PROBE_PATH,
+            response: () =>
+              new Response(
+                new ReadableStream({
+                  cancel() {
+                    bodyCancelled = true;
+                  },
+                }),
+                { status },
+              ),
+          },
+        ],
+        { allowImplicitQuarterProbe: false },
+      );
+      await expect(paced(client.readViolationEnfAssocQuarter(signal()))).rejects.toMatchObject({
+        data: { status, reason },
+      });
+      expect(bodyCancelled).toBe(true);
+      expect(http.calls).toHaveLength(1);
+      http.verify();
+    }
+
+    // Invalid JSON and schema mismatch fail cleanly on the single attempt.
+    http = network([{ path: QUARTER_PROBE_PATH, response: () => new Response('NOT-JSON') }], {
+      allowImplicitQuarterProbe: false,
+    });
+    await expect(paced(client.readViolationEnfAssocQuarter(signal()))).rejects.toMatchObject({
+      data: { reason: 'upstream_contract_changed' },
+    });
+    expect(http.calls).toHaveLength(1);
+    http.verify();
+
+    http = network([{ path: QUARTER_PROBE_PATH, rows: [{ pwsid: 'BAD' }] }], {
+      allowImplicitQuarterProbe: false,
+    });
+    await expect(paced(client.readViolationEnfAssocQuarter(signal()))).rejects.toMatchObject({
+      data: { reason: 'upstream_contract_changed' },
+    });
+    expect(http.calls).toHaveLength(1);
+    http.verify();
+
+    // 5s attempt timeout stops in a single attempt and releases the active slot.
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('probe timeout', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    try {
+      http = network(
+        [
+          {
+            path: QUARTER_PROBE_PATH,
+            response: (requestSignal) =>
+              new Promise<Response>((_resolve, reject) =>
+                requestSignal.addEventListener('abort', () => reject(requestSignal.reason), {
+                  once: true,
+                }),
+              ),
+          },
+        ],
+        { allowImplicitQuarterProbe: false },
+      );
+      await expect(paced(client.readViolationEnfAssocQuarter(signal()))).rejects.toMatchObject({
+        data: { reason: 'upstream_unavailable', retryable: true },
+      });
+      expect(http.calls).toHaveLength(1);
+      http.verify();
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    // Helper extracts the first non-empty trimmed string across rows.
+    expect(
+      client.extractSubmissionQuarter([
+        { pwsid: 'WA1234567', submissionyearquarter: null },
+        { pwsid: 'WA1234567', submissionyearquarter: '  ' },
+        { pwsid: 'WA1234567', submissionyearquarter: ' 2026Q3 ' },
+        { pwsid: 'WA1234567', submissionyearquarter: '2026Q2' },
+      ]),
+    ).toBe('2026Q3');
   });
 });

@@ -51,7 +51,7 @@ export const geographyFields = {
     'County served, requiring state; terminal County is ignored for matching, never inferred from operator address.',
   ),
 };
-/** Shared WATER_SYSTEM cohort selectors for discovery and state-mode violation membership. */
+/** Shared WATER_SYSTEM cohort selectors for discovery and state-mode membership. */
 export const systemFilterKeys = [
   'system_type',
   'population_min',

@@ -24,36 +24,79 @@ export function renderedText(text: string): string {
   return parts.join('');
 }
 
+/** Unsorted single-row DMAP path used to read the `violation_enf_assoc` submission quarter. */
+export const QUARTER_PROBE_PATH = '/dmapservice/sdwis.violation_enf_assoc/1:1/json';
+/** Live-captured EPA DMAP row for the unsorted single-row quarter probe. */
+export const QUARTER_PROBE_ROW = {
+  enforcement_id: 'CM1224',
+  pwsid: 'WA53AA139',
+  submissionquarter: 3,
+  submissionyear: 2026,
+  submissionyearquarter: '2026Q3',
+  violation_id: '05067552380',
+} as const;
+
 /** One expected request, including its full production URL path. */
 export interface Exchange {
   path: string | RegExp;
   response?: (signal: AbortSignal) => Response | Promise<Response>;
   rows?: unknown;
 }
+/** Optional controls for the sequential DMAP network fixture. */
+export interface NetworkOptions {
+  /** Auto-answer unlisted quarter probes with the captured 2026Q3 row; set false to require explicit expectations. */
+  allowImplicitQuarterProbe?: boolean;
+}
+function matchesExchangePath(expected: Exchange, pathname: string): boolean {
+  return typeof expected.path === 'string'
+    ? pathname === expected.path
+    : expected.path.test(pathname);
+}
+function isExplicitQuarterProbe(expected: Exchange | undefined): boolean {
+  if (!expected) return false;
+  if (typeof expected.path === 'string') return expected.path === QUARTER_PROBE_PATH;
+  return (
+    expected.path.test(QUARTER_PROBE_PATH) &&
+    !expected.path.test('/dmapservice/sdwis.violation_enf_assoc/sort/pwsid/1:1000/json')
+  );
+}
 /** Install a sequential network boundary; unexpected fetches always fail final verification. */
-export function network(exchanges: Exchange[]) {
+export function network(exchanges: Exchange[], options: NetworkOptions = {}) {
+  const allowImplicitQuarterProbe = options.allowImplicitQuarterProbe ?? true;
   const pending = [...exchanges];
   const failures: string[] = [];
   const calls: string[] = [];
+  const quarterProbes: string[] = [];
+  const allCalls: string[] = [];
   vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    calls.push(url.pathname);
-    const expected = pending.shift();
+    allCalls.push(url.pathname);
+    const signal =
+      url.origin === 'https://data.epa.gov' && init?.redirect === 'manual'
+        ? init.signal
+        : undefined;
     if (
-      url.origin !== 'https://data.epa.gov' ||
-      init?.redirect !== 'manual' ||
-      !init.signal ||
-      !expected ||
-      !(typeof expected.path === 'string'
-        ? url.pathname === expected.path
-        : expected.path.test(url.pathname))
+      allowImplicitQuarterProbe &&
+      url.pathname === QUARTER_PROBE_PATH &&
+      !isExplicitQuarterProbe(pending[0])
     ) {
+      quarterProbes.push(url.pathname);
+      if (!signal) {
+        failures.push(`Unexpected DMAP request: ${url.href}`);
+        return new Response(null, { status: 403 });
+      }
+      return Response.json([QUARTER_PROBE_ROW]);
+    }
+    calls.push(url.pathname);
+    if (url.pathname === QUARTER_PROBE_PATH) quarterProbes.push(url.pathname);
+    const expected = pending.shift();
+    if (!signal || !expected || !matchesExchangePath(expected, url.pathname)) {
       failures.push(`Unexpected DMAP request: ${url.href}`);
       return new Response(null, { status: 403 });
     }
     try {
       return expected.response
-        ? await expected.response(init.signal)
+        ? await expected.response(signal)
         : Response.json(expected.rows ?? []);
     } catch (error) {
       if (error instanceof Error && error.name === 'AssertionError') failures.push(error.message);
@@ -61,7 +104,9 @@ export function network(exchanges: Exchange[]) {
     }
   });
   return {
+    allCalls,
     calls,
+    quarterProbes,
     verify() {
       expect(failures).toEqual([]);
       expect(pending.map((entry) => String(entry.path))).toEqual([]);
