@@ -286,6 +286,8 @@ describe('canvas error recovery', () => {
     d.initCanvasService(f.canvas, 25000);
   });
   afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     d.initCanvasService(undefined, 25000);
     await f.canvas.shutdown(f.ctx);
   });
@@ -329,7 +331,30 @@ describe('canvas error recovery', () => {
     expectParity(recovered);
   });
 
-  it('exposes bounded operation-queue recovery through query, describe and drop', async () => {
+  it('declares accurate canvas_capacity_exhausted contracts across staging and dataframe tools', () => {
+    for (const tool of [d.violations, d.enforcement, d.contaminants]) {
+      const entry = tool.errors?.find((item) => item.reason === 'canvas_capacity_exhausted');
+      expect(entry).toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        thrownBy: 'service',
+      });
+      expect(entry).not.toHaveProperty('retryable');
+      expect(entry?.recovery).not.toContain('sdwis_dataframe_drop');
+    }
+    for (const tool of [d.query, d.describe, d.drop]) {
+      const entry = tool.errors?.find((item) => item.reason === 'canvas_capacity_exhausted');
+      expect(entry).toEqual({
+        reason: 'canvas_capacity_exhausted',
+        code: JsonRpcErrorCode.RateLimited,
+        retryable: true,
+        thrownBy: 'service',
+        when: 'The per-canvas operation queue is full.',
+        recovery: canvasHint,
+      });
+    }
+  });
+
+  it('exposes bounded operation-queue recovery through query, describe, drop and staging tools', async () => {
     const h = await stage();
     // All calls enter the real reservation queue before native DuckDB completes the first query.
     const pending = Array.from({ length: 5 }, () =>
@@ -340,10 +365,174 @@ describe('canvas error recovery', () => {
       [d.query, { canvas_id: h.canvas_id, sql: 'SELECT 2' }],
       [d.describe, { canvas_id: h.canvas_id }],
       [d.drop, { canvas_id: h.canvas_id, table_name: h.table_name }],
-    ] as const)
-      failure(await runToolContract(tool, args), 'canvas_capacity_exhausted', canvasHint);
+    ] as const) {
+      const res = await runToolContract(tool, args);
+      failure(res, 'canvas_capacity_exhausted', canvasHint);
+      expect(res.structuredContent).toMatchObject({
+        error: { data: { retryable: true } },
+      });
+      expect(JSON.stringify(res.content)).toContain(
+        '(reason canvas_capacity_exhausted · retryable)',
+      );
+    }
     expect((await results).every((result) => result.status === 'fulfilled')).toBe(true);
+
+    // Fill the real reservation queue at the staging boundary (after DMAP fetch) so staging hits queue-full deterministically.
+    let stagingSettled: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    d.setStageProducer((partition, ctx) => {
+      const stagingPending = Array.from({ length: 5 }, () =>
+        d.getCanvasService().query({ canvas_id: h.canvas_id, sql: 'SELECT 1', limit: 10 }, f.ctx),
+      );
+      stagingSettled = Promise.allSettled(stagingPending);
+      return d.getCanvasService().stage(partition, ctx);
+    });
+    const http = network([
+      { path: /sdwis\.violation\//, rows: [{ pwsid: 'WA1234567', violation_id: 'v1' }] },
+    ]);
+    const stagingQueueRes = await runToolContract(d.violations, {
+      pwsid: 'WA1234567',
+      stage: true,
+      canvas_id: h.canvas_id,
+    });
+    failure(stagingQueueRes, 'canvas_capacity_exhausted', canvasHint);
+    expect(stagingQueueRes.structuredContent).toMatchObject({
+      error: { data: { retryable: true } },
+    });
+    expect(JSON.stringify(stagingQueueRes.content)).toContain(
+      '(reason canvas_capacity_exhausted · retryable)',
+    );
+    expect(stagingSettled).toBeDefined();
+    expect((await stagingSettled!).every((result) => result.status === 'fulfilled')).toBe(true);
+    http.verify();
   });
+
+  it.each([false, true])(
+    'renders non-retryable table-cap and row-cap refusals on both surfaces with dataframeDropEnabled=%s',
+    async (dataframeDropEnabled) => {
+      vi.resetModules();
+      vi.stubEnv('SDWIS_DATAFRAME_DROP_ENABLED', String(dataframeDropEnabled));
+      d = await definitions();
+      await f.canvas.shutdown(f.ctx);
+      f = fixture();
+      d.initCanvasService(f.canvas, 25000);
+      d.setStageProducer((partition, ctx) => d.getCanvasService().stage(partition, ctx));
+
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      // Fill a canvas to 250 tables.
+      const tableCanvas = await d.getCanvasService().stageRelations(
+        {},
+        output(true),
+        Array.from({ length: 250 }, (_, i) => ({
+          relation: `t_${i}`,
+          rows: [],
+          schema: [{ name: 'value', type: 'INTEGER' as const, nullable: false }],
+        })),
+        f.ctx,
+      );
+      const http = network([
+        { path: /sdwis\.violation\//, rows: [{ pwsid: 'WA1234567', violation_id: 'v1' }] },
+        { path: /sdwis\.violation\//, rows: [{ pwsid: 'WA1234567', violation_id: 'v2' }] },
+      ]);
+
+      const tableRes = await paced(
+        runToolContract(d.violations, {
+          pwsid: 'WA1234567',
+          stage: true,
+          canvas_id: tableCanvas.canvas_id,
+        }),
+      );
+      const expectedTableHint = dataframeDropEnabled
+        ? 'Query staged tables with sdwis_dataframe_query, drop a table with sdwis_dataframe_drop, or omit canvas_id to stage additional partitions into a new canvas.'
+        : 'Query staged tables with sdwis_dataframe_query, or omit canvas_id to stage additional partitions into a new canvas.';
+      failure(tableRes, 'canvas_capacity_exhausted', expectedTableHint);
+      expect(tableRes.structuredContent).toMatchObject({
+        error: {
+          message: 'Canvas holds 250 of 250 tables and cannot stage 1 more.',
+          data: { retryable: false },
+        },
+      });
+      expect(JSON.stringify(tableRes.content)).toContain(
+        'Canvas holds 250 of 250 tables and cannot stage 1 more.',
+      );
+      expect(JSON.stringify(tableRes.content)).toContain(
+        '(reason canvas_capacity_exhausted · not retryable)',
+      );
+      expect(JSON.stringify(tableRes.content)).not.toContain('Reuse a canvas_id you already hold');
+
+      // Fill a canvas to 250,000 rows, then stage 1 more violation row into it.
+      const rowCanvas = await d.getCanvasService().stageRelations(
+        {},
+        output(true),
+        [
+          {
+            relation: 'full_rows',
+            rows: Array.from({ length: 250000 }, (_, i) => ({ i })),
+            schema: [{ name: 'i', type: 'INTEGER' as const, nullable: false }],
+          },
+        ],
+        f.ctx,
+      );
+      const rowRes = await paced(
+        runToolContract(d.violations, {
+          pwsid: 'WA1234567',
+          stage: true,
+          canvas_id: rowCanvas.canvas_id,
+        }),
+      );
+      const expectedRowHint = dataframeDropEnabled
+        ? 'Query staged tables with sdwis_dataframe_query, drop a table with sdwis_dataframe_drop, omit canvas_id to start a new canvas, or narrow the source selection or lower stage_max_rows.'
+        : 'Query staged tables with sdwis_dataframe_query, omit canvas_id to start a new canvas, or narrow the source selection or lower stage_max_rows.';
+      failure(rowRes, 'canvas_capacity_exhausted', expectedRowHint);
+      expect(rowRes.structuredContent).toMatchObject({
+        error: {
+          message: 'Canvas holds 250000 of 250000 staged rows and cannot stage 1 more.',
+          data: { retryable: false },
+        },
+      });
+      expect(JSON.stringify(rowRes.content)).toContain(
+        '(reason canvas_capacity_exhausted · not retryable)',
+      );
+
+      // Empty fresh canvas overflowing 250,000 rows in one partition.
+      d.setStageProducer((partition, ctx) =>
+        d.getCanvasService().stageRelations(
+          partition.input,
+          partition.output,
+          [
+            {
+              relation: 'oversized_partition',
+              rows: Array.from({ length: 250001 }, () => ({ i: 1 })),
+              schema: [{ name: 'i', type: 'INTEGER' as const, nullable: false }],
+            },
+          ],
+          ctx,
+        ),
+      );
+      const httpEmpty = network([
+        { path: /sdwis\.violation\//, rows: [{ pwsid: 'WA1234567', violation_id: 'v3' }] },
+      ]);
+      const emptyRes = await paced(
+        runToolContract(d.violations, {
+          pwsid: 'WA1234567',
+          stage: true,
+        }),
+      );
+      const expectedEmptyHint =
+        'Narrow the source selection or lower stage_max_rows so the partition fits within 250000 staged rows.';
+      failure(emptyRes, 'canvas_capacity_exhausted', expectedEmptyHint);
+      expect(emptyRes.structuredContent).toMatchObject({
+        error: {
+          message: 'Canvas holds 0 of 250000 staged rows and cannot stage 250001 more.',
+          data: { retryable: false },
+        },
+      });
+      expect(JSON.stringify(emptyRes.content)).not.toContain('sdwis_dataframe_query');
+      expect(JSON.stringify(emptyRes.content)).not.toContain('canvas_id');
+      expect(JSON.stringify(emptyRes.content)).not.toContain('sdwis_dataframe_drop');
+      http.verify();
+      httpEmpty.verify();
+    },
+  );
 
   it('passes real staging admission failures through every staging producer', async () => {
     await f.canvas.shutdown(f.ctx);
@@ -362,8 +551,11 @@ describe('canvas error recovery', () => {
       [d.violations, { pwsid: 'WA1234567', stage: true }],
       [d.enforcement, { pwsid: 'WA1234567', stage: true }],
       [d.contaminants, { dataset: 'violations', pwsid: 'WA1234567', stage: true }],
-    ] as const)
-      failure(await paced(runToolContract(tool, args)), 'canvas_capacity_exhausted', tenantCapHint);
+    ] as const) {
+      const res = await paced(runToolContract(tool, args));
+      failure(res, 'canvas_capacity_exhausted', tenantCapHint);
+      expect(res.structuredContent).toMatchObject({ error: { data: { retryable: true } } });
+    }
     http.verify();
     // Table removal does not release a canvas slot; reusing a held capability does.
     const removed = await runToolContract(d.drop, {

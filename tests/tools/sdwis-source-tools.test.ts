@@ -4,9 +4,17 @@
  */
 import process from 'node:process';
 import { config as coreConfig } from '@cyanheads/mcp-ts-core/config';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expectParity, network, paced } from '../services/sdwis/sdwis-fixtures.js';
+import {
+  type Exchange,
+  expectParity,
+  network,
+  paced,
+  QUARTER_PROBE_PATH,
+  QUARTER_PROBE_ROW,
+} from '../services/sdwis/sdwis-fixtures.js';
 
 let reference: typeof import('../../src/mcp-server/tools/definitions/list-reference.tool.js').listReferenceTool;
 let search: typeof import('../../src/mcp-server/tools/definitions/search-water-systems.tool.js').searchWaterSystemsTool;
@@ -1624,16 +1632,34 @@ describe('SDWIS source tool wiring', () => {
     },
   );
 
-  it('matches a punctuation-only action selector locally and returns empty without a dictionary fetch', async () => {
+  it('matches a punctuation-only action selector locally and reports its dictionary miss without interpolating punctuation', async () => {
     http = network([
       {
         path: /enforcement_action\/pwsid\/in\/WA1234567\/sort\//,
         rows: [{ pwsid: 'WA1234567', enforcement_id: 'unrelated' }],
       },
+      {
+        path: /sdwis\.ref_code_value\/value_type\/equals\/ENFORCEMENT_ACTION_TYPE_CODE\/sort\//,
+        rows: [
+          {
+            value_type: 'ENFORCEMENT_ACTION_TYPE_CODE',
+            value_code: 'SO+',
+            value_description: 'St No addtl Formal Action needed',
+          },
+        ],
+      },
     ]);
     expect(
       data(await paced(runToolContract(enforcement, { pwsid: 'WA1234567', action_type: '/#%' }))),
-    ).toMatchObject({ items: [], returned: 0, has_more: false, source_complete: true });
+    ).toMatchObject({
+      items: [],
+      returned: 0,
+      has_more: false,
+      source_complete: true,
+      notices: expect.arrayContaining([
+        'The action_type value "/#%" is absent from EPA\'s current ENFORCEMENT_ACTION_TYPE_CODE dictionary.',
+      ]),
+    });
   });
 
   it('exhausts broad county pages before intersecting exact membership and returns an empty match', async () => {
@@ -3372,6 +3398,16 @@ describe('SDWIS source tool wiring', () => {
         path: '/dmapservice/sdwis.water_system/state_code/equals/VT/and/pws_type_code/equals/TNCWS/and/is_school_or_daycare_ind/equals/Y/sort/pwsid/1:1000/json',
         rows: [],
       },
+      {
+        path: /sdwis\.ref_code_value\/value_type\/equals\/PWS_TYPE_CODE\/sort\//,
+        rows: [
+          {
+            value_type: 'PWS_TYPE_CODE',
+            value_code: 'TNCWS',
+            value_description: 'Transient non-community system',
+          },
+        ],
+      },
     ]);
     const found = data(
       await paced(
@@ -3446,8 +3482,13 @@ describe('SDWIS source tool wiring', () => {
         population_min: 200,
         population_max: 100,
       }),
-      runToolContract(contaminants, { dataset: 'lcr', state: 'WA', system_type: 'CWS' }),
-      runToolContract(contaminants, { dataset: 'lcr', state: 'WA', school_or_daycare: false }),
+      runToolContract(contaminants, { dataset: 'lcr', pwsid: 'WA1234567', system_type: 'CWS' }),
+      runToolContract(contaminants, {
+        dataset: 'lcr',
+        pwsid: 'WA1234567',
+        state: 'WA',
+        school_or_daycare: false,
+      }),
       runToolContract(contaminants, { dataset: 'ucmr5', state: 'WA', population_max: 0 }),
       runToolContract(contaminants, { dataset: 'ucmr5', zip: '98101', source: 'GW' }),
     ];
@@ -3828,5 +3869,873 @@ describe('SDWIS source tool wiring', () => {
     expect(foundSummaryParsed.notices).toHaveLength(1);
     expect((foundSummaryParsed.notices as string[])[0]).toContain('quarterly publication');
     http.verify();
+  });
+
+  it('reports provenance.violation_enf_assoc_quarter across all live SDWIS surfaces with 1-hour caching and zero bundled probes', async () => {
+    expect(search.output.shape.provenance.shape.violation_enf_assoc_quarter.description).toMatch(
+      /violation_enf_assoc.*does not date other/i,
+    );
+
+    // 1. Cold call: required read + 1 unsorted quarter probe; provenance.url remains the fact/discovery URL.
+    http = network(
+      [
+        { path: waterPath, rows: [{ pwsid: 'MS0250008', pws_activity_code: 'A' }] },
+        { path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const firstRaw = await paced(runToolContract(search, { pwsid: 'MS0250008' }));
+    const first = data(firstRaw);
+    expect(first.provenance).toMatchObject({
+      source: 'EPA SDWIS DMAP',
+      url: expect.stringContaining('sdwis.water_system'),
+      violation_enf_assoc_quarter: '2026Q3',
+    });
+    expect(JSON.stringify(firstRaw.content)).toContain('violation_enf_assoc_quarter');
+    expect(JSON.stringify(firstRaw.content)).toContain('2026Q3');
+    expect(http.quarterProbes).toEqual([QUARTER_PROBE_PATH]);
+    http.verify();
+
+    // 2. Subsequent calls across profile (summary + child), violations, enforcement, contaminants (violations + lcr),
+    // and live reference topics within 1 hour reuse the cached quarter with ZERO extra quarter probes.
+    vi.setSystemTime(Date.now() + 3500000);
+    http = network(
+      [
+        { path: waterPath, rows: [{ pwsid: 'MS0250008', pws_name: 'Jackson' }] },
+        { path: waterPath, rows: [{ pwsid: 'MS0250008' }] },
+        { path: /^\/dmapservice\/sdwis\.water_system_facility\//, rows: [] },
+        { path: violationPath, rows: [{ pwsid: 'MS0250008', violation_id: 'V1' }] },
+        {
+          path: /^\/dmapservice\/sdwis\.enforcement_action\//,
+          rows: [{ pwsid: 'MS0250008', enforcement_id: 'E1' }],
+        },
+        { path: violationPath, rows: [{ pwsid: 'MS0250008', violation_id: 'V2' }] },
+        {
+          path: /^\/dmapservice\/sdwis\.lcr_sample\//,
+          rows: [{ pwsid: 'MS0250008', sample_id: 'S1' }],
+        },
+        {
+          path: /^\/dmapservice\/sdwis\.lcr_sample_result\//,
+          rows: [{ pwsid: 'MS0250008', sample_id: 'S1', sample_measure: 0.002 }],
+        },
+        {
+          path: dictionaryPath,
+          rows: [{ value_type: 'VIOLATION_CODE', value_code: '01', value_description: 'MCL' }],
+        },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    for (const raw of [
+      await paced(runToolContract(profile, { pwsid: 'MS0250008', section: 'summary' })),
+      await paced(runToolContract(profile, { pwsid: 'MS0250008', section: 'facilities' })),
+      await paced(runToolContract(violations, { pwsid: 'MS0250008' })),
+      await paced(runToolContract(enforcement, { pwsid: 'MS0250008' })),
+      await paced(runToolContract(contaminants, { dataset: 'violations', pwsid: 'MS0250008' })),
+      await paced(runToolContract(contaminants, { dataset: 'lcr', pwsid: 'MS0250008' })),
+      await paced(runToolContract(reference, { topic: 'violation_types' })),
+    ]) {
+      expect(data(raw).provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    }
+    expect(http.quarterProbes).toEqual([]);
+    http.verify();
+
+    // 3. After 1 hour TTL expires, the next live SDWIS call probes once and updates the cached quarter.
+    vi.setSystemTime(Date.now() + 101000);
+    http = network(
+      [
+        { path: waterPath, rows: [{ pwsid: 'MS0250008', pws_activity_code: 'A' }] },
+        {
+          path: QUARTER_PROBE_PATH,
+          rows: [{ ...QUARTER_PROBE_ROW, submissionyearquarter: '2026Q4' }],
+        },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    expect(
+      data(await paced(runToolContract(search, { pwsid: 'MS0250008' }))).provenance,
+    ).toMatchObject({
+      violation_enf_assoc_quarter: '2026Q4',
+    });
+    expect(http.quarterProbes).toEqual([QUARTER_PROBE_PATH]);
+    http.verify();
+
+    // 4. All five bundled reference topics never probe DMAP and never emit violation_enf_assoc_quarter.
+    http = network([], { allowImplicitQuarterProbe: false });
+    for (const topic of [
+      'identifiers',
+      'system_types',
+      'sources',
+      'standards',
+      'coverage',
+    ] as const) {
+      const bundledResult = data(await runToolContract(reference, { topic }));
+      expect(bundledResult.provenance).not.toHaveProperty('violation_enf_assoc_quarter');
+      expect(JSON.stringify(bundledResult.notices)).not.toContain('violation_enf_assoc');
+    }
+    expect(http.allCalls).toEqual([]);
+    http.verify();
+  });
+
+  it('reuses submissionyearquarter from violation_enf_assoc reads with zero probe calls and falls back only when empty', async () => {
+    // 1. Cold section: "associations" with non-empty rows -> 0 /1:1/json probes, seeds 1-hour cache.
+    http = network(
+      [
+        {
+          path: /^\/dmapservice\/sdwis\.violation_enf_assoc\/pwsid\/in\/MS0250008\/sort\//,
+          rows: [
+            {
+              pwsid: 'MS0250008',
+              violation_id: 'V1',
+              enforcement_id: 'E1',
+              submissionyearquarter: '2026Q3',
+            },
+          ],
+        },
+        { path: waterPath, rows: [{ pwsid: 'MS0250008', pws_activity_code: 'A' }] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const assoc = data(
+      await paced(runToolContract(enforcement, { pwsid: 'MS0250008', section: 'associations' })),
+    );
+    expect(assoc.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    // Subsequent call reuses the seeded cache with 0 probe calls.
+    const followUp = data(await paced(runToolContract(search, { pwsid: 'MS0250008' })));
+    expect(followUp.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    expect(http.quarterProbes).toEqual([]);
+    http.verify();
+
+    // 2. Cold violation_id companion read -> reuses submissionyearquarter with 0 /1:1/json probes.
+    vi.setSystemTime(Date.now() + 3600001);
+    http = network(
+      [
+        {
+          path: /^\/dmapservice\/sdwis\.violation_enf_assoc\/pwsid\/equals\/MS0250008\/and\/violation_id\/equals\/V1\/sort\//,
+          rows: [
+            {
+              pwsid: 'MS0250008',
+              violation_id: 'V1',
+              enforcement_id: 'E1',
+              submissionyearquarter: '2026Q4',
+            },
+          ],
+        },
+        {
+          path: /^\/dmapservice\/sdwis\.enforcement_action\//,
+          rows: [{ pwsid: 'MS0250008', enforcement_id: 'E1' }],
+        },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const byViolation = data(
+      await paced(runToolContract(enforcement, { pwsid: 'MS0250008', violation_id: 'V1' })),
+    );
+    expect(byViolation.provenance).toMatchObject({
+      url: expect.stringContaining('sdwis.enforcement_action'),
+      violation_enf_assoc_quarter: '2026Q4',
+    });
+    expect(http.quarterProbes).toEqual([]);
+    http.verify();
+
+    // 3. Cold section: "associations" with empty rows falls back to /1:1/json once.
+    vi.setSystemTime(Date.now() + 3600001);
+    http = network(
+      [
+        {
+          path: /^\/dmapservice\/sdwis\.violation_enf_assoc\/pwsid\/in\/MS0250008\/sort\//,
+          rows: [],
+        },
+        { path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const emptyAssoc = data(
+      await paced(runToolContract(enforcement, { pwsid: 'MS0250008', section: 'associations' })),
+    );
+    expect(emptyAssoc.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    expect(http.quarterProbes).toEqual([QUARTER_PROBE_PATH]);
+    http.verify();
+  });
+
+  it('coalesces concurrent cold quarter probes, keeps peer waiters alive on one abort, and aborts the fetch when the last waiter cancels', async () => {
+    // 1. Three concurrent cold callers share exactly one /1:1/json probe.
+    let probeCount = 0;
+    const probeResolvers: (() => void)[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (pathname === QUARTER_PROBE_PATH) {
+        probeCount++;
+        return new Promise<Response>((resolve) => {
+          probeResolvers.push(() => resolve(Response.json([QUARTER_PROBE_ROW])));
+        });
+      }
+      const match = /pwsid\/equals\/(WA\d{7})/.exec(pathname);
+      return Response.json([{ pwsid: match?.[1] ?? 'WA0000001', pws_activity_code: 'A' }]);
+    });
+    const call1 = runToolContract(search, { pwsid: 'WA0000001' });
+    const call2 = runToolContract(search, { pwsid: 'WA0000002' });
+    const call3 = runToolContract(search, { pwsid: 'WA0000003' });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(probeCount).toBe(1);
+    expect(probeResolvers).toHaveLength(1);
+    probeResolvers.shift()?.();
+    const settled = await paced(Promise.all([call1, call2, call3]));
+    expect(probeCount).toBe(1);
+    for (const raw of settled)
+      expect(data(raw).provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+
+    // 2. Peer waiter survival: aborting caller 1 does NOT cancel the shared probe for caller 2.
+    vi.setSystemTime(Date.now() + 3600001);
+    probeCount = 0;
+    let probeAborted = false;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const pathname = new URL(input instanceof Request ? input.url : String(input)).pathname;
+      if (pathname === QUARTER_PROBE_PATH) {
+        probeCount++;
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              probeAborted = true;
+              reject(init.signal?.reason);
+            },
+            { once: true },
+          );
+          probeResolvers.push(() => resolve(Response.json([QUARTER_PROBE_ROW])));
+        });
+      }
+      const match = /pwsid\/equals\/(WA\d{7})/.exec(pathname);
+      return Response.json([{ pwsid: match?.[1] ?? 'WA0000001', pws_activity_code: 'A' }]);
+    });
+    const abortA = new AbortController();
+    const peerA = runToolContract(
+      search,
+      { pwsid: 'WA0000004' },
+      { context: { signal: abortA.signal } },
+    );
+    const peerB = runToolContract(search, { pwsid: 'WA0000005' });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(probeCount).toBe(1);
+    abortA.abort(new DOMException('caller A stopped', 'AbortError'));
+    const resA = await peerA;
+    expect(resA).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.RequestCancelled } },
+    });
+    expect(probeAborted).toBe(false);
+    probeResolvers.shift()?.();
+    const resB = await paced(peerB);
+    expect(data(resB).provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    expect(probeCount).toBe(1);
+
+    // 3. Ref-count-0 cleanup: when the sole waiter aborts, the shared probe fetch aborts with no floating request.
+    vi.setSystemTime(Date.now() + 3600001);
+    probeCount = 0;
+    probeAborted = false;
+    const abortSole = new AbortController();
+    const sole = runToolContract(
+      search,
+      { pwsid: 'WA0000006' },
+      { context: { signal: abortSole.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(probeCount).toBe(1);
+    abortSole.abort(new DOMException('sole caller stopped', 'AbortError'));
+    const soleRes = await sole;
+    expect(soleRes).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.RequestCancelled } },
+    });
+    expect(probeAborted).toBe(true);
+    http = network([], { allowImplicitQuarterProbe: false });
+  });
+
+  it('degrades without failing the main call or caching probe failures, and preserves continuation state on abort', async () => {
+    const notice =
+      'Could not read EPA DMAP violation_enf_assoc submission quarter; provenance.violation_enf_assoc_quarter is omitted.';
+    const failures: Exchange[] = [
+      { path: QUARTER_PROBE_PATH, response: () => new Response('nope', { status: 404 }) },
+      { path: QUARTER_PROBE_PATH, response: () => new Response('nope', { status: 403 }) },
+      { path: QUARTER_PROBE_PATH, response: () => new Response('nope', { status: 429 }) },
+      { path: QUARTER_PROBE_PATH, response: () => new Response('nope', { status: 500 }) },
+      { path: QUARTER_PROBE_PATH, response: () => new Response('NOT-JSON') },
+      { path: QUARTER_PROBE_PATH, rows: [] },
+      {
+        path: QUARTER_PROBE_PATH,
+        rows: [{ ...QUARTER_PROBE_ROW, submissionyearquarter: null }],
+      },
+      { path: QUARTER_PROBE_PATH, response: hangResponse },
+    ];
+    for (const failure of failures) {
+      http = network(
+        [{ path: waterPath, rows: [{ pwsid: 'WA1234567', pws_activity_code: 'A' }] }, failure],
+        { allowImplicitQuarterProbe: false },
+      );
+      const raw = await paced(runToolContract(search, { pwsid: 'WA1234567' }));
+      const parsed = data(raw);
+      expect(parsed.items).toHaveLength(1);
+      expect(parsed.provenance).not.toHaveProperty('violation_enf_assoc_quarter');
+      expect(parsed.notices).toContain(notice);
+      expect(JSON.stringify(raw.content)).not.toContain('violation_enf_assoc_quarter =');
+      expect(JSON.stringify(raw.content)).not.toContain('undefined');
+      expect(http.quarterProbes).toEqual([QUARTER_PROBE_PATH]);
+      http.verify();
+    }
+
+    // Because failures are never cached, the next call probes again and succeeds.
+    http = network(
+      [
+        { path: waterPath, rows: [{ pwsid: 'WA1234567', pws_activity_code: 'A' }] },
+        { path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const recovered = data(await paced(runToolContract(search, { pwsid: 'WA1234567' })));
+    expect(recovered.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    expect(recovered.notices).not.toContain(notice);
+    http.verify();
+
+    // Cursor continuation aborted during a cold quarter probe leaves job.step/pending intact for retry.
+    vi.setSystemTime(Date.now() + 3600001);
+    http = network(
+      [
+        {
+          path: waterPath,
+          rows: [
+            { pwsid: 'WA1234567', state_code: 'WA', pws_activity_code: 'A' },
+            { pwsid: 'WA1234568', state_code: 'WA', pws_activity_code: 'A' },
+          ],
+        },
+        { path: QUARTER_PROBE_PATH, response: () => new Response(null, { status: 500 }) },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const page1Cold = data(await paced(runToolContract(search, { state: 'WA', limit: 1 })));
+    expect(page1Cold.provenance).not.toHaveProperty('violation_enf_assoc_quarter');
+    const cursorCold = String(page1Cold.next_cursor);
+    const abortPage2 = new AbortController();
+    http = network(
+      [
+        {
+          path: QUARTER_PROBE_PATH,
+          response: (sig) => {
+            abortPage2.abort(new DOMException('page 2 cancelled', 'AbortError'));
+            return hangResponse(sig);
+          },
+        },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const cancelledPage2 = await paced(
+      runToolContract(
+        search,
+        { state: 'WA', limit: 1, cursor: cursorCold },
+        { context: { signal: abortPage2.signal } },
+      ),
+    );
+    expect(cancelledPage2).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.RequestCancelled } },
+    });
+    http.verify();
+    // Retrying the exact same cursor still delivers row 2 (job.step and job.pending were not corrupted!).
+    http = network([{ path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] }], {
+      allowImplicitQuarterProbe: false,
+    });
+    const page2 = data(
+      await paced(runToolContract(search, { state: 'WA', limit: 1, cursor: cursorCold })),
+    );
+    expect(page2).toMatchObject({
+      items: [{ pwsid: 'WA1234568' }],
+      has_more: false,
+      provenance: { violation_enf_assoc_quarter: '2026Q3' },
+    });
+    // Finished final-cursor replay retains provenance.violation_enf_assoc_quarter with zero DMAP calls.
+    http.verify();
+    http = network([], { allowImplicitQuarterProbe: false });
+    expect(
+      data(await paced(runToolContract(search, { state: 'WA', limit: 1, cursor: cursorCold }))),
+    ).toEqual(page2);
+    expect(http.allCalls).toEqual([]);
+    http.verify();
+  });
+
+  it('skips the quarter probe when remaining budget leaves no room above the staging reserve, but still serves a warm cache', async () => {
+    const { setStageProducer } = await import('../../src/services/sdwis/drinking-water-service.js');
+    setStageProducer(async (partition) => ({
+      canvas_id: 'c-budget',
+      table_name: 'violations_p0',
+      row_count: partition.rows.length,
+      source_complete: partition.output.source_complete,
+      expires_at: '2026-10-25T01:00:00Z',
+      pointer: 'Inspect staged rows.',
+    }));
+    const notice =
+      'Could not read EPA DMAP violation_enf_assoc submission quarter; provenance.violation_enf_assoc_quarter is omitted.';
+    const fullPage = Array.from({ length: 1000 }, (_, i) => ({
+      pwsid: 'WA1234567',
+      violation_id: `V${String(i).padStart(4, '0')}`,
+    }));
+    // Cold cache: page 1 commits 1000 rows, page 2 hangs until the 40s checkpoint reserve -> 0ms probe budget -> skip probe.
+    http = network(
+      [
+        { path: /sdwis\.violation\/.*\/1:1000\/json$/, rows: fullPage },
+        { path: /sdwis\.violation\/.*\/1001:2000\/json$/, response: hangResponse },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const coldBudget = data(
+      await paced(runToolContract(violations, { pwsid: 'WA1234567', stage: true })),
+    );
+    expect(coldBudget.dataset).toMatchObject({ row_count: 1000 });
+    expect(coldBudget.provenance).not.toHaveProperty('violation_enf_assoc_quarter');
+    expect(coldBudget.notices).toContain(notice);
+    expect(http.quarterProbes).toEqual([]);
+    http.verify();
+
+    // Seed cache via a normal call, then verify a 40s checkpointed staged call still emits the cached quarter with 0 probes.
+    http = network(
+      [
+        { path: violationPath, rows: [{ pwsid: 'WA1234567', violation_id: 'V1' }] },
+        { path: QUARTER_PROBE_PATH, rows: [QUARTER_PROBE_ROW] },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    expect(
+      data(await paced(runToolContract(violations, { pwsid: 'WA1234567' }))).provenance,
+    ).toMatchObject({
+      violation_enf_assoc_quarter: '2026Q3',
+    });
+    http.verify();
+
+    http = network(
+      [
+        { path: /sdwis\.violation\/.*\/1:1000\/json$/, rows: fullPage },
+        { path: /sdwis\.violation\/.*\/1001:2000\/json$/, response: hangResponse },
+      ],
+      { allowImplicitQuarterProbe: false },
+    );
+    const warmBudget = data(
+      await paced(runToolContract(violations, { pwsid: 'WA1234567', stage: true })),
+    );
+    expect(warmBudget.provenance).toMatchObject({ violation_enf_assoc_quarter: '2026Q3' });
+    expect(warmBudget.notices).not.toContain(notice);
+    expect(http.quarterProbes).toEqual([]);
+    http.verify();
+  });
+
+  it('emits primary_source_code and pws_type_code (including null) on both surfaces for violations and contaminants without extra dictionary reads', async () => {
+    // Live-captured DMAP violation rows from MS0250008 (SW/CWS) and NY1120111 (null/CWS, inactive).
+    const rows = [
+      {
+        pwsid: 'MS0250008',
+        violation_id: '7100102',
+        primary_source_code: 'SW',
+        pws_type_code: 'CWS',
+        population_served_count: 189673,
+        pws_activity_code: 'A',
+        pop_cat_5_code: '5',
+      },
+      {
+        pwsid: 'NY1120111',
+        violation_id: '8',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 14,
+        pws_activity_code: 'N',
+        pop_cat_5_code: '1',
+      },
+    ];
+    http = network([
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/MS0250008/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [rows[0]],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/NY1120111/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [rows[1]],
+      },
+    ]);
+    const msViol = data(await paced(runToolContract(violations, { pwsid: 'MS0250008' })));
+    expect(msViol.items).toEqual([
+      {
+        pwsid: 'MS0250008',
+        violation_id: '7100102',
+        primary_source_code: 'SW',
+        pws_type_code: 'CWS',
+        population_served_count: 189673,
+        contaminant_label: null,
+        violation_label: null,
+        violation_category_label: null,
+        compliance_status_label: null,
+        rule_label: null,
+      },
+    ]);
+    const nyContam = data(
+      await paced(runToolContract(contaminants, { dataset: 'violations', pwsid: 'NY1120111' })),
+    );
+    expect(nyContam.items).toEqual([
+      {
+        pwsid: 'NY1120111',
+        violation_id: '8',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+        population_served_count: 14,
+        contaminant_label: null,
+        violation_label: null,
+        violation_category_label: null,
+        compliance_status_label: null,
+        rule_label: null,
+      },
+    ]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('applies state-mode system cohort filters on enforcement actions and LCR, binds cursors, and shares completedMemberships across violations, actions, and LCR', async () => {
+    // Live-captured VT CWS population_min >= 10001 cohort (VT0005016, VT0005053) plus enforcement and LCR rows.
+    http = network([
+      {
+        path: '/dmapservice/sdwis.water_system/state_code/equals/VT/and/population_served_count/greaterThanEqual/10001/and/population_served_count/lessThanEqual/50000/and/primary_source_code/equals/SW/and/pws_type_code/equals/CWS/and/is_school_or_daycare_ind/equals/N/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005016',
+            state_code: 'VT',
+            pws_type_code: 'CWS',
+            primary_source_code: 'SW',
+            population_served_count: 13250,
+            is_school_or_daycare_ind: 'N',
+          },
+          {
+            pwsid: 'VT0005053',
+            state_code: 'VT',
+            pws_type_code: 'CWS',
+            primary_source_code: 'SW',
+            population_served_count: 42000,
+            is_school_or_daycare_ind: 'N',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.violation/pwsid/in/VT0005016%2CVT0005053/sort/pwsid:asc,violation_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005016',
+            violation_id: 'V1',
+            primary_source_code: 'SW',
+            pws_type_code: 'CWS',
+          },
+        ],
+      },
+      // Switching to enforcement_action on the exact same cohort makes 0 extra water_system reads!
+      {
+        path: '/dmapservice/sdwis.enforcement_action/pwsid/in/VT0005016%2CVT0005053/sort/pwsid:asc,enforcement_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005016',
+            enforcement_id: '3438231',
+            enforcement_action_type_code: 'SOX',
+            originator_code: 'S',
+            enforcement_date: '2019-09-03 00:00:00',
+          },
+          {
+            pwsid: 'VT0005053',
+            enforcement_id: '3438235',
+            enforcement_action_type_code: 'SFJ',
+            originator_code: 'S',
+            enforcement_date: '2022-10-19 00:00:00',
+          },
+        ],
+      },
+      {
+        path: /value_type\/equals\/ENFORCEMENT_ACTION_TYPE_CODE\//,
+        rows: [
+          {
+            value_type: 'ENFORCEMENT_ACTION_TYPE_CODE',
+            value_code: 'SOX',
+            value_description: 'St Compliance achieved',
+          },
+          {
+            value_type: 'ENFORCEMENT_ACTION_TYPE_CODE',
+            value_code: 'SFJ',
+            value_description: 'St Formal NOV issued',
+          },
+        ],
+      },
+      {
+        path: /value_type\/equals\/ORIGINATOR_CODE\//,
+        rows: [{ value_type: 'ORIGINATOR_CODE', value_code: 'S', value_description: 'State' }],
+      },
+      // Switching to LCR on the exact same cohort also makes 0 extra water_system reads!
+      {
+        path: '/dmapservice/sdwis.lcr_sample/pwsid/in/VT0005016%2CVT0005053/sort/pwsid:asc,sample_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005016',
+            sample_id: 'VT17959',
+            sampling_start_date: '2022-06-01 00:00:00',
+            sampling_end_date: '2022-09-30 00:00:00',
+          },
+          {
+            pwsid: 'VT0005053',
+            sample_id: 'VT18780',
+            sampling_start_date: '2022-06-01 00:00:00',
+            sampling_end_date: '2022-09-30 00:00:00',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.lcr_sample_result/pwsid/in/VT0005016%2CVT0005053/sort/pwsid:asc,sample_id:asc,sar_id:asc/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005016',
+            sample_id: 'VT17959',
+            contaminant_code: 'PB90',
+            sample_measure: 0.0074,
+            sar_id: 18605636,
+            unit_of_measure: 'mg/L',
+          },
+          {
+            pwsid: 'VT0005053',
+            sample_id: 'VT18780',
+            contaminant_code: 'PB90',
+            sample_measure: 0.0027,
+            sar_id: 18942757,
+            unit_of_measure: 'mg/L',
+          },
+        ],
+      },
+      {
+        path: /value_type\/equals\/CONTAMINANT_CODE\//,
+        rows: [{ value_type: 'CONTAMINANT_CODE', value_code: 'PB90', value_description: 'Lead' }],
+      },
+    ]);
+
+    const cohort = {
+      state: 'Vermont',
+      system_type: ' cws ',
+      population_min: 10001,
+      population_max: 50000,
+      source: ' sw ',
+      school_or_daycare: false,
+    };
+    const expectedFilters = {
+      state: 'VT',
+      state_basis: 'reported_legal_entity',
+      system_type: 'CWS',
+      population_min: 10001,
+      population_max: 50000,
+      source: 'SW',
+      school_or_daycare: false,
+    };
+
+    const violRes = data(await paced(runToolContract(violations, cohort)));
+    expect(violRes).toMatchObject({ effective_filters: expectedFilters, returned: 1 });
+    expect(http.calls.filter((p) => p.includes('sdwis.water_system'))).toHaveLength(1);
+
+    const enf1 = data(await paced(runToolContract(enforcement, { ...cohort, limit: 1 })));
+    expect(enf1).toMatchObject({
+      effective_filters: { ...expectedFilters, section: 'actions', stage: false },
+      items: [expect.objectContaining({ pwsid: 'VT0005016', enforcement_id: '3438231' })],
+      returned: 1,
+      has_more: true,
+      notices: expect.arrayContaining([
+        expect.stringContaining('Reused reported geographic membership'),
+      ]),
+    });
+    const enfCursor = String(enf1.next_cursor);
+    for (const mutated of [
+      { ...cohort, system_type: 'NTNCWS', limit: 1, cursor: enfCursor },
+      { ...cohort, population_min: 10002, limit: 1, cursor: enfCursor },
+      { ...cohort, population_max: 49999, limit: 1, cursor: enfCursor },
+      { ...cohort, source: 'GW', limit: 1, cursor: enfCursor },
+      { ...cohort, school_or_daycare: true, limit: 1, cursor: enfCursor },
+      { state: 'Vermont', limit: 1, cursor: enfCursor },
+    ])
+      error(await paced(runToolContract(enforcement, mutated)), 'cursor_invalid');
+    const enf2 = data(
+      await paced(runToolContract(enforcement, { ...cohort, limit: 1, cursor: enfCursor })),
+    );
+    expect(enf2).toMatchObject({
+      items: [expect.objectContaining({ pwsid: 'VT0005053', enforcement_id: '3438235' })],
+      returned: 1,
+      has_more: false,
+    });
+
+    const lcr1 = data(
+      await paced(runToolContract(contaminants, { dataset: 'lcr', ...cohort, limit: 1 })),
+    );
+    expect(lcr1).toMatchObject({
+      effective_filters: { ...expectedFilters, dataset: 'lcr', stage: false },
+      items: [expect.objectContaining({ pwsid: 'VT0005016', sample_id: 'VT17959' })],
+      returned: 1,
+      has_more: true,
+      notices: expect.arrayContaining([
+        expect.stringContaining('Reused reported geographic membership'),
+      ]),
+    });
+    const lcrCursor = String(lcr1.next_cursor);
+    for (const mutated of [
+      { dataset: 'lcr' as const, ...cohort, system_type: 'TNCWS', limit: 1, cursor: lcrCursor },
+      { dataset: 'lcr' as const, ...cohort, population_min: 0, limit: 1, cursor: lcrCursor },
+      { dataset: 'lcr' as const, ...cohort, school_or_daycare: true, limit: 1, cursor: lcrCursor },
+    ])
+      error(await paced(runToolContract(contaminants, mutated)), 'cursor_invalid');
+    const lcr2 = data(
+      await paced(
+        runToolContract(contaminants, { dataset: 'lcr', ...cohort, limit: 1, cursor: lcrCursor }),
+      ),
+    );
+    expect(lcr2).toMatchObject({
+      items: [expect.objectContaining({ pwsid: 'VT0005053', sample_id: 'VT18780' })],
+      returned: 1,
+      has_more: false,
+    });
+    // Still only 1 water_system inventory read across all 3 tools!
+    expect(http.calls.filter((p) => p.includes('sdwis.water_system'))).toHaveLength(1);
+  });
+
+  it('applies cohort filters in county confirm for enforcement actions and LCR and rejects disallowed modes pre-HTTP', async () => {
+    const disallowed = [
+      // Missing state
+      runToolContract(enforcement, { system_type: 'CWS' }),
+      runToolContract(enforcement, { school_or_daycare: false }),
+      runToolContract(enforcement, { population_min: 0 }),
+      runToolContract(enforcement, { population_max: 0 }),
+      runToolContract(contaminants, { dataset: 'lcr', system_type: 'CWS' }),
+      runToolContract(contaminants, { dataset: 'lcr', school_or_daycare: false }),
+      runToolContract(contaminants, { dataset: 'lcr', population_min: 0 }),
+      // PWSID mode (with or without state), including falsy false/0
+      runToolContract(enforcement, { pwsid: 'WA1234567', system_type: 'CWS' }),
+      runToolContract(enforcement, { pwsid: 'WA1234567', state: 'WA', system_type: 'CWS' }),
+      runToolContract(enforcement, { pwsid: 'WA1234567', school_or_daycare: false }),
+      runToolContract(enforcement, { pwsid: 'WA1234567', population_min: 0 }),
+      runToolContract(enforcement, { pwsid: 'WA1234567', population_max: 0 }),
+      runToolContract(contaminants, { dataset: 'lcr', pwsid: 'WA1234567', system_type: 'CWS' }),
+      runToolContract(contaminants, {
+        dataset: 'lcr',
+        pwsid: 'WA1234567',
+        state: 'WA',
+        school_or_daycare: false,
+      }),
+      runToolContract(contaminants, { dataset: 'lcr', pwsid: 'WA1234567', population_max: 0 }),
+      // Disallowed enforcement sections / violation_id
+      runToolContract(enforcement, {
+        pwsid: 'WA1234567',
+        section: 'associations',
+        system_type: 'CWS',
+      }),
+      runToolContract(enforcement, {
+        state: 'WA',
+        section: 'associations',
+        school_or_daycare: false,
+      }),
+      runToolContract(enforcement, {
+        pwsid: 'WA1234567',
+        state: 'WA',
+        section: 'associations',
+        population_min: 0,
+      }),
+      runToolContract(enforcement, {
+        pwsid: 'WA1234567',
+        violation_id: 'V1',
+        system_type: 'CWS',
+      }),
+      runToolContract(enforcement, {
+        state: 'WA',
+        violation_id: 'V1',
+        school_or_daycare: false,
+      }),
+      runToolContract(enforcement, {
+        pwsid: 'WA1234567',
+        state: 'WA',
+        violation_id: 'V1',
+        population_max: 0,
+      }),
+      // Disallowed UCMR5 dataset
+      runToolContract(contaminants, { dataset: 'ucmr5', state: 'WA', school_or_daycare: false }),
+      runToolContract(contaminants, { dataset: 'ucmr5', zip: '98101', population_min: 0 }),
+      // Reversed population bounds
+      runToolContract(enforcement, { state: 'WA', population_min: 500, population_max: 100 }),
+      runToolContract(contaminants, {
+        dataset: 'lcr',
+        state: 'WA',
+        population_min: 500,
+        population_max: 100,
+      }),
+    ];
+    for (const pending of disallowed) error(await pending, 'invalid_selector');
+    expect(http.calls).toEqual([]);
+
+    // Blank strings preprocess to unset, so PWSID enforcement/LCR calls succeed.
+    http = network([
+      {
+        path: '/dmapservice/sdwis.enforcement_action/pwsid/in/WA1234567/sort/pwsid:asc,enforcement_id:asc/1:1000/json',
+        rows: [],
+      },
+      // County confirm applies all 5 cohort filters for enforcement actions and reuses membership for LCR.
+      {
+        path: /geographic_area\/county_served\/equals\/CHITTENDEN\//,
+        rows: [
+          { pwsid: 'VT0005053', county_served: 'CHITTENDEN' },
+          { pwsid: 'VT0005091', county_served: 'CHITTENDEN' },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.water_system/pwsid/in/VT0005053%2CVT0005091/and/state_code/equals/VT/and/population_served_count/greaterThanEqual/10000/and/population_served_count/lessThanEqual/50000/and/primary_source_code/equals/SW/and/pws_type_code/equals/CWS/and/is_school_or_daycare_ind/equals/N/sort/pwsid/1:1000/json',
+        rows: [
+          {
+            pwsid: 'VT0005053',
+            state_code: 'VT',
+            population_served_count: 42000,
+            primary_source_code: 'SW',
+            pws_type_code: 'CWS',
+            is_school_or_daycare_ind: 'N',
+          },
+        ],
+      },
+      {
+        path: '/dmapservice/sdwis.enforcement_action/pwsid/in/VT0005053/sort/pwsid:asc,enforcement_id:asc/1:1000/json',
+        rows: [{ pwsid: 'VT0005053', enforcement_id: 'E-CHITT' }],
+      },
+      {
+        path: '/dmapservice/sdwis.lcr_sample/pwsid/in/VT0005053/sort/pwsid:asc,sample_id:asc/1:1000/json',
+        rows: [{ pwsid: 'VT0005053', sample_id: 'S-CHITT' }],
+      },
+      {
+        path: '/dmapservice/sdwis.lcr_sample_result/pwsid/in/VT0005053/sort/pwsid:asc,sample_id:asc,sar_id:asc/1:1000/json',
+        rows: [{ pwsid: 'VT0005053', sample_id: 'S-CHITT', sar_id: 1 }],
+      },
+    ]);
+
+    const blankEnf = data(
+      await paced(
+        runToolContract(enforcement, { pwsid: 'WA1234567', system_type: '  ', source: '\t' }),
+      ),
+    );
+    expect(blankEnf.effective_filters).not.toHaveProperty('system_type');
+    expect(blankEnf.effective_filters).not.toHaveProperty('source');
+
+    const countyCohort = {
+      state: 'VT',
+      county: 'Chittenden County',
+      system_type: 'CWS',
+      population_min: 10000,
+      population_max: 50000,
+      source: 'SW',
+      school_or_daycare: false,
+    };
+    const enfCounty = data(await paced(runToolContract(enforcement, countyCohort)));
+    expect(enfCounty.items).toEqual([
+      expect.objectContaining({ pwsid: 'VT0005053', enforcement_id: 'E-CHITT' }),
+    ]);
+    const lcrCounty = data(
+      await paced(runToolContract(contaminants, { dataset: 'lcr', ...countyCohort })),
+    );
+    expect(lcrCounty.items).toEqual([
+      expect.objectContaining({ pwsid: 'VT0005053', sample_id: 'S-CHITT' }),
+    ]);
+    expect(lcrCounty.notices).toEqual(
+      expect.arrayContaining([expect.stringContaining('Reused reported geographic membership')]),
+    );
   });
 });

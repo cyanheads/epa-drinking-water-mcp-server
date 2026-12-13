@@ -9,6 +9,7 @@ import {
 import { databaseError, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as serverConfig from '@/config/server-config.js';
 import { CANVAS_POINTER, CanvasService } from '@/services/dataframe/canvas-service.js';
 import { fixture, output } from './canvas-fixtures.js';
 
@@ -17,6 +18,7 @@ beforeEach(() => {
   f = fixture();
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   await f.canvas.shutdown(f.ctx);
 });
@@ -602,18 +604,99 @@ describe('real canvas service', () => {
     ).toEqual([h.table_name]);
   });
 
-  it('caps table admission and query rows while preserving incomplete aggregate lineage', async () => {
+  it('stages 17+ partitions up to the 250-table cap, refuses 251st and 248+3 UCMR overflow, and caps query rows', async () => {
+    vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+      clampLimits: true,
+      dataframeDropEnabled: false,
+    });
     const h = await stage();
+    // 1 + 16 = 17 tables succeeds (previously refused at 16).
+    const seventeenth = await f.service.stageRelations(
+      { canvas_id: h.canvas_id },
+      output(),
+      Array.from({ length: 16 }, (_, i) => ({ ...relation, relation: `part_${i}`, rows: [] })),
+      f.ctx,
+    );
+    expect(seventeenth.canvas_id).toBe(h.canvas_id);
+    // Fill to 247 tables, then add a 3-table UCMR-shaped partition to hit exactly 250.
+    await f.service.stageRelations(
+      { canvas_id: h.canvas_id },
+      output(),
+      Array.from({ length: 230 }, (_, i) => ({ ...relation, relation: `fill_${i}`, rows: [] })),
+      f.ctx,
+    );
+    const exact250 = await f.service.stageRelations(
+      { canvas_id: h.canvas_id },
+      output(),
+      [
+        { ...relation, relation: 'ucmr_occ', rows: [] },
+        { ...relation, relation: 'ucmr_add', rows: [] },
+        { ...relation, relation: 'ucmr_zip', rows: [] },
+      ],
+      f.ctx,
+    );
+    expect(exact250.canvas_id).toBe(h.canvas_id);
+
+    // 251st table refuses with retryable: false and populated hint without drop tool when disabled.
+    const capError: unknown = await f.service
+      .stageRelations({ canvas_id: h.canvas_id }, output(), [relation], f.ctx)
+      .catch((err: unknown) => err);
+    expect(capError).toBeInstanceOf(McpError);
+    expect(capError).toMatchObject({
+      message: 'Canvas holds 250 of 250 tables and cannot stage 1 more.',
+      data: {
+        reason: 'canvas_capacity_exhausted',
+        retryable: false,
+        recovery: {
+          hint: expect.stringContaining('sdwis_dataframe_query'),
+        },
+      },
+    });
+    const capHintDisabled = (capError as McpError).data?.recovery as { hint: string };
+    expect(capHintDisabled.hint).toContain('omit canvas_id');
+    expect(capHintDisabled.hint).not.toContain('sdwis_dataframe_drop');
+
+    // When drop is enabled, the same refusal includes sdwis_dataframe_drop.
+    vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+      clampLimits: true,
+      dataframeDropEnabled: true,
+    });
+    const capErrorDrop: unknown = await f.service
+      .stageRelations({ canvas_id: h.canvas_id }, output(), [relation], f.ctx)
+      .catch((err: unknown) => err);
+    expect(capErrorDrop).toMatchObject({
+      message: 'Canvas holds 250 of 250 tables and cannot stage 1 more.',
+      data: {
+        reason: 'canvas_capacity_exhausted',
+        retryable: false,
+        recovery: {
+          hint: expect.stringContaining('sdwis_dataframe_drop'),
+        },
+      },
+    });
+
+    // Drop 2 tables (248 live) and verify a 3-table UCMR-shaped partition refuses (248 + 3 > 250).
+    await f.service.drop({ canvas_id: h.canvas_id, table_name: exact250.table_name }, f.ctx);
+    await f.service.drop({ canvas_id: h.canvas_id, table_name: seventeenth.table_name }, f.ctx);
     await expect(
       f.service.stageRelations(
         { canvas_id: h.canvas_id },
         output(),
-        Array.from({ length: 16 }, () => relation),
+        [
+          { ...relation, relation: 'ucmr_occ2', rows: [] },
+          { ...relation, relation: 'ucmr_add2', rows: [] },
+          { ...relation, relation: 'ucmr_zip2', rows: [] },
+        ],
         f.ctx,
       ),
-    ).rejects.toMatchObject({ data: { reason: 'canvas_capacity_exhausted' } });
+    ).rejects.toMatchObject({
+      message: 'Canvas holds 248 of 250 tables and cannot stage 3 more.',
+      data: { reason: 'canvas_capacity_exhausted', retryable: false },
+    });
+
+    const fresh = await stage();
     const large = await f.service.stageRelations(
-      { canvas_id: h.canvas_id },
+      { canvas_id: fresh.canvas_id },
       output(),
       [
         {
@@ -624,7 +707,7 @@ describe('real canvas service', () => {
       ],
       f.ctx,
     );
-    const page = await query(h.canvas_id, `SELECT i FROM ${large.table_name}`);
+    const page = await query(fresh.canvas_id, `SELECT i FROM ${large.table_name}`);
     expect(page).toMatchObject({
       row_count: 25000,
       truncated: true,
@@ -632,14 +715,129 @@ describe('real canvas service', () => {
       source_complete: false,
       has_more: true,
     });
-    expect((await query(h.canvas_id, 'SELECT 1 WHERE false')).items).toEqual([]);
-    expect(await query(h.canvas_id, `SELECT * FROM ${h.table_name} OFFSET 10`)).toMatchObject({
+    expect((await query(fresh.canvas_id, 'SELECT 1 WHERE false')).items).toEqual([]);
+    expect(
+      await query(fresh.canvas_id, `SELECT * FROM ${fresh.table_name} OFFSET 10`),
+    ).toMatchObject({
       items: [],
       returned: 0,
       row_count: 0,
       has_more: false,
       truncated: false,
     });
+  });
+
+  it('reuses reconciled tables in stageRelations and describe and reads only the primary table after registration', async () => {
+    const h = await stage();
+    const instance = await f.canvas.acquire(h.canvas_id, f.ctx);
+    vi.spyOn(f.canvas, 'acquire').mockResolvedValue(instance);
+    const describeSpy = vi.spyOn(instance, 'describe');
+
+    const second = await f.service.stageRelations(
+      { canvas_id: h.canvas_id },
+      output(),
+      [
+        { ...relation, relation: 'primary_part' },
+        { ...relation, relation: 'companion_part', rows: [] },
+      ],
+      f.ctx,
+    );
+    expect(second).toMatchObject({
+      canvas_id: h.canvas_id,
+      row_count: 2,
+      expires_at: expect.any(String),
+    });
+    expect(describeSpy).toHaveBeenCalledTimes(2);
+    expect(describeSpy.mock.calls[0]?.[0]).toEqual({ signal: f.ctx.signal });
+    expect(describeSpy.mock.calls[1]?.[0]).toEqual({
+      tableName: second.table_name,
+      signal: f.ctx.signal,
+    });
+
+    describeSpy.mockClear();
+    const described = await f.service.describe({ canvas_id: h.canvas_id, limit: 10 }, f.ctx);
+    expect(describeSpy).toHaveBeenCalledTimes(1);
+    expect(describeSpy.mock.calls[0]?.[0]).toEqual({ signal: f.ctx.signal });
+    expect(described).toMatchObject({ returned: 3, totalCount: 3, has_more: false });
+    expect(described.items.find((item) => item.table_name === second.table_name)).toMatchObject({
+      row_count: 2,
+      columns: relation.schema,
+    });
+  });
+
+  it('differentiates populated vs empty fresh canvas row-cap refusals and honors dataframeDropEnabled', async () => {
+    const h = await stage();
+    const overflow = {
+      ...relation,
+      rows: Array.from({ length: 250000 }, () => ({ value: null, sampled: null })),
+    };
+
+    // Populated canvas, drop disabled.
+    vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+      clampLimits: true,
+      dataframeDropEnabled: false,
+    });
+    const popDisabled: unknown = await f.service
+      .stageRelations({ canvas_id: h.canvas_id }, output(), [overflow], f.ctx)
+      .catch((err: unknown) => err);
+    expect(popDisabled).toMatchObject({
+      message: 'Canvas holds 2 of 250000 staged rows and cannot stage 250000 more.',
+      data: {
+        reason: 'canvas_capacity_exhausted',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('sdwis_dataframe_query') },
+      },
+    });
+    const popDisabledHint = (popDisabled as McpError).data?.recovery as { hint: string };
+    expect(popDisabledHint.hint).toContain('omit canvas_id');
+    expect(popDisabledHint.hint).toContain('stage_max_rows');
+    expect(popDisabledHint.hint).not.toContain('sdwis_dataframe_drop');
+
+    // Populated canvas, drop enabled.
+    vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+      clampLimits: true,
+      dataframeDropEnabled: true,
+    });
+    const popEnabled: unknown = await f.service
+      .stageRelations({ canvas_id: h.canvas_id }, output(), [overflow], f.ctx)
+      .catch((err: unknown) => err);
+    expect(popEnabled).toMatchObject({
+      message: 'Canvas holds 2 of 250000 staged rows and cannot stage 250000 more.',
+      data: {
+        reason: 'canvas_capacity_exhausted',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('sdwis_dataframe_drop') },
+      },
+    });
+
+    // Empty fresh canvas (canvas_id omitted) overflows 250,000 rows: drops fresh canvas and omits held-table/canvas_id/drop advice.
+    const emptyOverflow = {
+      ...relation,
+      rows: Array.from({ length: 250001 }, () => ({ value: null, sampled: null })),
+    };
+    for (const dataframeDropEnabled of [false, true]) {
+      vi.spyOn(serverConfig, 'getServerConfig').mockReturnValue({
+        clampLimits: true,
+        dataframeDropEnabled,
+      });
+      const beforeCount = f.canvas.countForTenant(f.ctx);
+      const emptyErr: unknown = await f.service
+        .stageRelations({}, output(), [emptyOverflow], f.ctx)
+        .catch((err: unknown) => err);
+      expect(emptyErr).toMatchObject({
+        message: 'Canvas holds 0 of 250000 staged rows and cannot stage 250001 more.',
+        data: {
+          reason: 'canvas_capacity_exhausted',
+          retryable: false,
+          recovery: { hint: expect.stringContaining('stage_max_rows') },
+        },
+      });
+      const emptyHint = (emptyErr as McpError).data?.recovery as { hint: string };
+      expect(emptyHint.hint).not.toContain('sdwis_dataframe_query');
+      expect(emptyHint.hint).not.toContain('canvas_id');
+      expect(emptyHint.hint).not.toContain('sdwis_dataframe_drop');
+      expect(f.canvas.countForTenant(f.ctx)).toBe(beforeCount);
+    }
   });
 
   it('pages describe metadata and binds its cursor to the exact table selection', async () => {
@@ -700,7 +898,15 @@ describe('real canvas service', () => {
     });
     expect(results[5]).toMatchObject({
       status: 'rejected',
-      reason: { data: { reason: 'canvas_capacity_exhausted' } },
+      reason: {
+        data: {
+          reason: 'canvas_capacity_exhausted',
+          retryable: true,
+          recovery: {
+            hint: 'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
+          },
+        },
+      },
     });
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(4);
     expect((await query(h.canvas_id, 'SELECT 2 AS value')).items).toEqual([{ value: 2 }]);
@@ -735,7 +941,10 @@ describe('real canvas service', () => {
         ],
         f.ctx,
       ),
-    ).rejects.toMatchObject({ data: { reason: 'canvas_capacity_exhausted' } });
+    ).rejects.toMatchObject({
+      message: 'Canvas holds 2 of 250000 staged rows and cannot stage 250001 more.',
+      data: { reason: 'canvas_capacity_exhausted', retryable: false },
+    });
     for (let i = 0; i < 16; i++)
       await query(h.canvas_id, `SELECT ${i} AS value UNION ALL SELECT ${i + 100}`, { limit: 1 });
     await expect(
@@ -786,5 +995,75 @@ describe('real canvas service', () => {
       returned: 1,
       has_more: false,
     });
+  });
+
+  it('registers primary_source_code and pws_type_code as nullable VARCHAR on empty and populated violation partitions without derived labels', async () => {
+    const empty = await f.service.stage(
+      {
+        input: {},
+        output: output(false),
+        table: 'violation',
+        rows: [],
+      },
+      f.ctx,
+    );
+    const populated = await f.service.stage(
+      {
+        input: { canvas_id: empty.canvas_id },
+        output: output(true),
+        table: 'violation',
+        rows: [
+          {
+            pwsid: 'MS0250008',
+            violation_id: '7100102',
+            primary_source_code: 'SW',
+            pws_type_code: 'CWS',
+            population_served_count: 189673,
+          },
+          {
+            pwsid: 'NY1120111',
+            violation_id: '8',
+            primary_source_code: null,
+            pws_type_code: 'CWS',
+            population_served_count: 14,
+          },
+        ],
+      },
+      f.ctx,
+    );
+    const metadata = await f.service.describe({ canvas_id: empty.canvas_id, limit: 100 }, f.ctx);
+    expect(metadata.items).toHaveLength(2);
+    for (const item of metadata.items) {
+      const cols = item.columns as { name: string; type: string; nullable: boolean }[];
+      expect(cols).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'primary_source_code', type: 'VARCHAR', nullable: true }),
+          expect.objectContaining({ name: 'pws_type_code', type: 'VARCHAR', nullable: true }),
+        ]),
+      );
+      const colNames = cols.map((col) => col.name);
+      expect(colNames).not.toContain('primary_source_label');
+      expect(colNames).not.toContain('pws_type_label');
+      expect(colNames).not.toContain('pws_activity_code');
+      expect(colNames).not.toContain('pop_cat_5_code');
+    }
+    const unioned = await query(
+      empty.canvas_id,
+      `SELECT pwsid, violation_id, primary_source_code, pws_type_code FROM ${empty.table_name} UNION ALL SELECT pwsid, violation_id, primary_source_code, pws_type_code FROM ${populated.table_name} ORDER BY pwsid`,
+    );
+    expect(unioned.items).toEqual([
+      {
+        pwsid: 'MS0250008',
+        violation_id: '7100102',
+        primary_source_code: 'SW',
+        pws_type_code: 'CWS',
+      },
+      {
+        pwsid: 'NY1120111',
+        violation_id: '8',
+        primary_source_code: null,
+        pws_type_code: 'CWS',
+      },
+    ]);
   });
 });

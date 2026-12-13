@@ -198,9 +198,15 @@ describe('raw source selector compatibility', () => {
     }
   });
 
-  it('preserves water-system cohort selector schemas and normalization across discovery and violation tools', () => {
-    for (const tool of [searchWaterSystemsTool, getViolationsTool, searchContaminantsTool]) {
-      const base = tool === searchContaminantsTool ? { dataset: 'violations' as const } : {};
+  it('preserves water-system cohort selector schemas and normalization across discovery, violation, enforcement, and LCR tools', () => {
+    const consumers = [
+      { tool: searchWaterSystemsTool, base: {} },
+      { tool: getViolationsTool, base: {} },
+      { tool: getEnforcementActionsTool, base: {} },
+      { tool: searchContaminantsTool, base: { dataset: 'violations' as const } },
+      { tool: searchContaminantsTool, base: { dataset: 'lcr' as const } },
+    ];
+    for (const { tool, base } of consumers) {
       const parsed = tool.input.parse({
         ...base,
         state: 'Mississippi',

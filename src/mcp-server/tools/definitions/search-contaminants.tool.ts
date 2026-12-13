@@ -20,7 +20,7 @@ import { produceSource, produceUcmr } from '@/services/sdwis/drinking-water-serv
 /** Retrieve one explicitly selected contaminant evidence dataset. */
 export const searchContaminantsTool = tool('sdwis_search_contaminants', {
   description:
-    'Retrieve SDWIS violations, Lead and Copper Rule summaries or UCMR 5 occurrence measurements by explicitly choosing dataset. Lead/arsenic/nitrate/TTHM aliases in violations resolve to SDWIS codes; LCR lead/copper resolve to PB90/CU90 summaries, which are not individual household samples. UCMR PFAS covers 29 analytes and lithium is separate; censored values remain unknown below reporting limits. System filters (system_type, population_min, population_max, source, school_or_daycare) apply only to dataset violations in state mode (state without pwsid, all activities included); ZIP and detected_only apply only to UCMR. Dates select compliance periods, LCR sample periods or UCMR collection dates respectively. Stage analytical partitions only when DataCanvas is enabled and retain all continuations.',
+    'Retrieve SDWIS violations, Lead and Copper Rule summaries or UCMR 5 occurrence measurements by explicitly choosing dataset. Lead/arsenic/nitrate/TTHM aliases in violations resolve to SDWIS codes, and violation rows include primary_source_code and pws_type_code as repeated water-system attributes from EPA DMAP, not properties of the violation; LCR lead/copper resolve to PB90/CU90 summaries, which are not individual household samples. UCMR PFAS covers 29 analytes and lithium is separate; censored values remain unknown below reporting limits. System filters (system_type, population_min, population_max, source, school_or_daycare) apply only to dataset violations or lcr in state mode (state without pwsid, all activities included); ZIP and detected_only apply only to UCMR. Dates select compliance periods, LCR sample periods or UCMR collection dates respectively. Stage analytical partitions only when DataCanvas is enabled and retain all continuations.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -34,7 +34,7 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
         'Evidence source: violations for SDWA violations, lcr for lead/copper summaries, ucmr5 for occurrence measurements; provide pwsid or state, or zip alone for ucmr5.',
       ),
     ...geographyFields,
-    ...systemFilterFields('Violations state mode only'),
+    ...systemFilterFields('Violations and LCR state mode only'),
     ...dateFields,
     ...pagingFields,
     zip: optionalText(
@@ -79,11 +79,10 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
     {
       reason: 'canvas_capacity_exhausted',
       code: JsonRpcErrorCode.RateLimited,
-      retryable: true,
       thrownBy: 'service',
       when: 'Canvas admission, operation queue, table or row capacity is full.',
       recovery:
-        'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
+        'Query staged tables with sdwis_dataframe_query, omit canvas_id for a new canvas, narrow the selection or lower stage_max_rows when full, or reuse a held canvas_id and wait for expiry on admission or queue limits.',
     },
     {
       reason: 'invalid_selector',
@@ -196,10 +195,10 @@ export const searchContaminantsTool = tool('sdwis_search_contaminants', {
     if (input.dataset !== 'ucmr5' && (input.zip !== undefined || input.detected_only !== undefined))
       throw ctx.fail('invalid_selector', 'zip and detected_only belong to dataset ucmr5 only.');
     if (hasSystemFilter(input)) {
-      if (input.dataset !== 'violations')
+      if (input.dataset === 'ucmr5')
         throw ctx.fail(
           'invalid_selector',
-          'system_type, population_min, population_max, source and school_or_daycare belong to dataset violations in state mode only.',
+          'system_type, population_min, population_max, source and school_or_daycare belong to dataset violations or lcr in state mode only.',
         );
       if (!input.state || input.pwsid)
         throw ctx.fail(

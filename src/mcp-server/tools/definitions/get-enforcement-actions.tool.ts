@@ -5,14 +5,21 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { dateFields, geographyFields, optionalText, pagingFields } from '@/domain/source-inputs.js';
+import {
+  dateFields,
+  geographyFields,
+  hasSystemFilter,
+  optionalText,
+  pagingFields,
+  systemFilterFields,
+} from '@/domain/source-inputs.js';
 import { formatSource, sourceOutputShape } from '@/domain/source-output.js';
 import { produceSource } from '@/services/sdwis/drinking-water-service.js';
 
 /** Read public enforcement source text and explicitly paged association rows. */
 export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
   description:
-    'Retrieve reported enforcement actions for a public water system or reported legal-entity state, optionally intersected with county served. Provide pwsid or state for actions. section actions returns source action codes, originator, calendar date and untrusted source comments; it does not imply every record is a federal order or monetary penalty. section associations and violation_id require pwsid and preserve any supplied geographic intersection. Associations page composite PWSID/violation/action keys and snapshot-quarter fields separately. Cold EPA association reads (section associations or violation_id) can take minutes and exceed the 45-second work budget, though retrying later can succeed; for direct action lookup without reading associations, match latest_enforcement_id or rtc_enforcement_id from sdwis_get_violations against section actions without violation_id. Date filters mean inclusive enforcement date and apply only to actions. Set stage true for a bounded analytical partition.',
+    'Retrieve reported enforcement actions for a public water system or reported legal-entity state, optionally narrowed by county served and state-mode system filters (system_type, population_min, population_max, source, school_or_daycare; actions without violation_id only, all activities included). Provide pwsid or state for actions. section actions returns source action codes, originator, calendar date and untrusted source comments; it does not imply every record is a federal order or monetary penalty. section associations and violation_id require pwsid and preserve any supplied geographic intersection. Associations page composite PWSID/violation/action keys and snapshot-quarter fields separately. Cold EPA association reads (section associations or violation_id) can take minutes and exceed the 45-second work budget, though retrying later can succeed; for direct action lookup without reading associations, match latest_enforcement_id or rtc_enforcement_id from sdwis_get_violations against section actions without violation_id. Date filters mean inclusive enforcement date and apply only to actions. Set stage true for a bounded analytical partition.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -21,6 +28,7 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
   },
   input: z.object({
     ...geographyFields,
+    ...systemFilterFields('Actions state mode only'),
     section: z
       .enum(['actions', 'associations'])
       .default('actions')
@@ -32,7 +40,9 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
     ),
     ...dateFields,
     ...pagingFields,
-    action_type: optionalText('Exact enforcement-action type code; actions section only.'),
+    action_type: optionalText(
+      'Exact case-insensitive enforcement-action type code, such as SFJ, SO+, or EF/; actions section only.',
+    ),
     originator: optionalText(
       'Exact case-insensitive originator code, such as F, H, R, or S. Actions section only.',
     ),
@@ -64,16 +74,15 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
     {
       reason: 'canvas_capacity_exhausted',
       code: JsonRpcErrorCode.RateLimited,
-      retryable: true,
       thrownBy: 'service',
       when: 'Canvas admission, operation queue, table or row capacity is full.',
       recovery:
-        'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
+        'Query staged tables with sdwis_dataframe_query, omit canvas_id for a new canvas, narrow the selection or lower stage_max_rows when full, or reuse a held canvas_id and wait for expiry on admission or queue limits.',
     },
     {
       reason: 'invalid_selector',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'PWSID/state is missing, associations or violation_id lack pwsid, or association section contains action-only selectors.',
+      when: 'PWSID/state is missing, associations or violation_id lack pwsid, or selectors are incompatible with the section or mode.',
       recovery:
         'Use sdwis_list_reference to check identifiers and dataset-specific selectors, then retry the source tool.',
     },
@@ -150,6 +159,18 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
     },
   ],
   handler(input, ctx) {
+    if (hasSystemFilter(input)) {
+      if (input.section !== 'actions' || input.violation_id)
+        throw ctx.fail(
+          'invalid_selector',
+          'system_type, population_min, population_max, source and school_or_daycare apply only to section actions without violation_id in state mode.',
+        );
+      if (!input.state || input.pwsid)
+        throw ctx.fail(
+          'invalid_selector',
+          'system_type, population_min, population_max, source and school_or_daycare apply only to state mode (provide state without pwsid).',
+        );
+    }
     if (!input.pwsid && !input.state)
       throw ctx.fail('invalid_selector', 'Provide pwsid or state for actions.');
     if (!input.pwsid && (input.section === 'associations' || input.violation_id))
@@ -162,6 +183,12 @@ export const getEnforcementActionsTool = tool('sdwis_get_enforcement_actions', {
         'invalid_selector',
         'Association paging accepts violation_id but action/date predicates require section actions.',
       );
+    if (
+      input.population_min !== undefined &&
+      input.population_max !== undefined &&
+      input.population_min > input.population_max
+    )
+      throw ctx.fail('invalid_selector', 'population_min must not exceed population_max.');
     return produceSource(
       'sdwis_get_enforcement_actions',
       input.section === 'actions' ? 'enforcement_action' : 'violation_enf_assoc',

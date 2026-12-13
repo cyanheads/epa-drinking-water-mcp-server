@@ -933,7 +933,7 @@ describe('real UCMR producer through tool contract', () => {
     const filler = await service.stageRelations(
       { canvas_id: handle.canvas_id },
       first,
-      Array.from({ length: 11 }, (_, i) => ({
+      Array.from({ length: 245 }, (_, i) => ({
         relation: `filler${i}`,
         rows: [{ value: i }],
         schema: [{ name: 'value', type: 'INTEGER' as const, nullable: false }],
@@ -941,9 +941,16 @@ describe('real UCMR producer through tool contract', () => {
       canvas.ctx,
     );
     const next = { ...input, canvas_id: handle.canvas_id, cursor: first.next_cursor };
-    error(await runToolContract(tool, next), 'canvas_capacity_exhausted');
+    const refused = await runToolContract(tool, next);
+    error(refused, 'canvas_capacity_exhausted');
+    expect(refused.structuredContent).toMatchObject({
+      error: {
+        message: 'Canvas holds 248 of 250 tables and cannot stage 3 more.',
+        data: { retryable: false },
+      },
+    });
     const instance = await canvas.canvas.acquire(handle.canvas_id, canvas.ctx);
-    expect(await instance.describe()).toHaveLength(14);
+    expect(await instance.describe()).toHaveLength(248);
     await service.drop(filler, canvas.ctx);
     const retried = data(await runToolContract(tool, next));
     expect(retried).toMatchObject({
@@ -951,7 +958,7 @@ describe('real UCMR producer through tool contract', () => {
       source_complete: false,
       dataset: { row_count: 1 },
     });
-    expect(await instance.describe()).toHaveLength(16);
+    expect(await instance.describe()).toHaveLength(250);
     expect((await instance.query(`SELECT sample_id FROM ${handle.table_name}`)).rows).toEqual([
       { sample_id: 'S1' },
     ]);

@@ -52,7 +52,7 @@ export const dataframeDescribeTool = tool('sdwis_dataframe_describe', {
       code: JsonRpcErrorCode.RateLimited,
       retryable: true,
       thrownBy: 'service',
-      when: 'Canvas admission, operation queue, table or row capacity is full.',
+      when: 'The per-canvas operation queue is full.',
       recovery:
         'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
     },

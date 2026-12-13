@@ -20,7 +20,7 @@ import { produceSource } from '@/services/sdwis/drinking-water-service.js';
 /** Retrieve the selected published violation rows or stage a bounded partition. */
 export const getViolationsTool = tool('sdwis_get_violations', {
   description:
-    'Retrieve reported historical SDWA violations for a PWSID or reported legal-entity state, optionally narrowed by county, state-mode system filters (system_type, population_min, population_max, source, school_or_daycare; all activities included), contaminant, category or compliance flags. Dates mean inclusive compliance-period overlap, not sampling dates; either known endpoint can establish overlap, while indeterminate overlap is excluded and reported. Monitoring/reporting violations may have no measured concentration. Missing records do not establish current compliance or water safety. Set stage true to acquire a bounded analytical partition, retaining every continuation before drawing complete conclusions.',
+    'Retrieve reported historical SDWA violations for a PWSID or reported legal-entity state, optionally narrowed by county, state-mode system filters (system_type, population_min, population_max, source, school_or_daycare; all activities included), contaminant, category or compliance flags. Violation rows include primary_source_code and pws_type_code as repeated water-system attributes from EPA DMAP, not properties of the violation. Dates mean inclusive compliance-period overlap, not sampling dates; either known endpoint can establish overlap, while indeterminate overlap is excluded and reported. Monitoring/reporting violations may have no measured concentration. Missing records do not establish current compliance or water safety. Set stage true to acquire a bounded analytical partition, retaining every continuation before drawing complete conclusions.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -75,11 +75,10 @@ export const getViolationsTool = tool('sdwis_get_violations', {
     {
       reason: 'canvas_capacity_exhausted',
       code: JsonRpcErrorCode.RateLimited,
-      retryable: true,
       thrownBy: 'service',
       when: 'Canvas admission, operation queue, table or row capacity is full.',
       recovery:
-        'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
+        'Query staged tables with sdwis_dataframe_query, omit canvas_id for a new canvas, narrow the selection or lower stage_max_rows when full, or reuse a held canvas_id and wait for expiry on admission or queue limits.',
     },
     {
       reason: 'invalid_selector',

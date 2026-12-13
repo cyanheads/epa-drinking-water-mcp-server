@@ -22,17 +22,24 @@ import {
   rateLimited,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
+import { getServerConfig } from '@/config/server-config.js';
 import { resolveInlineLimit } from '@/domain/inline-limit.js';
 import { type PublicRow, type Table, tableSchemas } from '@/domain/sdwis-contracts.js';
 import { labelColumns, labelField } from '@/domain/sdwis-label-columns.js';
 import type { SelectionCoverage, SourceOutput } from '@/domain/source-output.js';
-import type { SourcePartition } from '@/services/sdwis/drinking-water-service.js';
+import { PAGE_SIZE, type SourcePartition } from '@/services/sdwis/drinking-water-service.js';
 
 /** Every capability carries executable next steps. */
 export const CANVAS_POINTER =
   'Use sdwis_dataframe_describe with this canvas_id to inspect table names and columns, then sdwis_dataframe_query with this canvas_id to analyze the staged rows.';
 /** Per-table sliding TTL (`registerTable({ ttlMs })`); canvas lifetime follows `CanvasRegistry` (`CANVAS_TTL_MS`). */
 const TABLE_TTL_MS = 10800000;
+/** Staged source row ceiling per canvas. */
+const MAX_ROWS_PER_CANVAS = 250000;
+/** Derived table ceiling so one-page checkpoint partitions bind on rows rather than tables. */
+const MAX_TABLES_PER_CANVAS = Math.floor(MAX_ROWS_PER_CANVAS / PAGE_SIZE);
+const QUEUE_FULL_RECOVERY =
+  'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.';
 /** Only framework caller-error contracts carry public diagnostics; arbitrary engine errors do not. */
 const SQL_DIAGNOSTICS = new Map<string, readonly string[]>([
   [SQL_GATE_REASONS.invalidSql, ['binderMessage', 'statementType']],
@@ -46,11 +53,38 @@ const SQL_DIAGNOSTICS = new Map<string, readonly string[]>([
   [DUCKDB_ERROR_REASONS.sqlParseError, []],
   [DUCKDB_ERROR_REASONS.sqlReadOnly, []],
 ]);
-const capacityExhausted = () =>
-  rateLimited(
-    'Reuse a canvas_id you already hold, wait for expiry, or narrow the source selection.',
-    { reason: 'canvas_capacity_exhausted', retryable: true },
+const queueFull = () =>
+  rateLimited(QUEUE_FULL_RECOVERY, {
+    reason: 'canvas_capacity_exhausted',
+    retryable: true,
+    recovery: { hint: QUEUE_FULL_RECOVERY },
+  });
+const tableCapacityExhausted = (liveCount: number, incomingTables: number) => {
+  const dropStep = getServerConfig().dataframeDropEnabled
+    ? 'drop a table with sdwis_dataframe_drop, '
+    : '';
+  const hint =
+    liveCount > 0
+      ? `Query staged tables with sdwis_dataframe_query, ${dropStep}or omit canvas_id to stage additional partitions into a new canvas.`
+      : `Stage at most ${MAX_TABLES_PER_CANVAS} tables per canvas.`;
+  return rateLimited(
+    `Canvas holds ${liveCount} of ${MAX_TABLES_PER_CANVAS} tables and cannot stage ${incomingTables} more.`,
+    { reason: 'canvas_capacity_exhausted', retryable: false, recovery: { hint } },
   );
+};
+const rowCapacityExhausted = (liveCount: number, liveRows: number, incomingRows: number) => {
+  const dropStep = getServerConfig().dataframeDropEnabled
+    ? 'drop a table with sdwis_dataframe_drop, '
+    : '';
+  const hint =
+    liveCount > 0
+      ? `Query staged tables with sdwis_dataframe_query, ${dropStep}omit canvas_id to start a new canvas, or narrow the source selection or lower stage_max_rows.`
+      : `Narrow the source selection or lower stage_max_rows so the partition fits within ${MAX_ROWS_PER_CANVAS} staged rows.`;
+  return rateLimited(
+    `Canvas holds ${liveRows} of ${MAX_ROWS_PER_CANVAS} staged rows and cannot stage ${incomingRows} more.`,
+    { reason: 'canvas_capacity_exhausted', retryable: false, recovery: { hint } },
+  );
+};
 const cursorSchema = z
   .object({
     kind: z.enum(['describe', 'query']),
@@ -238,7 +272,7 @@ export class CanvasService {
   private async operation<T>(
     id: string | undefined,
     ctx: Context,
-    run: (instance: CanvasInstance, state: State) => Promise<T>,
+    run: (instance: CanvasInstance, state: State, live: TableInfo[]) => Promise<T> | T,
   ): Promise<T> {
     ctx.signal.throwIfAborted();
     this.sweep();
@@ -269,7 +303,7 @@ export class CanvasService {
     const held = state;
     if (held.queue.length >= 4) {
       if (reservedNew) this.states.delete(held);
-      throw capacityExhausted();
+      throw queueFull();
     }
     try {
       await new Promise<void>((resolve, reject) => {
@@ -299,8 +333,8 @@ export class CanvasService {
       instance = await this.canvas.acquire(id, ctx, { signal: ctx.signal });
       held.id = instance.canvasId;
       held.expiresAt = instance.expiresAt;
-      await this.reconcile(instance, held, ctx.signal);
-      return await run(instance, held);
+      const live = await this.reconcile(instance, held, ctx.signal);
+      return await run(instance, held, live);
     } catch (cause) {
       if (reservedNew && instance) await this.canvas.drop(instance.canvasId, ctx);
       if (reservedNew || (cause instanceof McpError && cause.data?.reason === 'canvas_not_found'))
@@ -447,14 +481,13 @@ export class CanvasService {
     return this.operation(
       typeof input.canvas_id === 'string' ? input.canvas_id : undefined,
       ctx,
-      async (instance, state) => {
-        const live = await this.reconcile(instance, state, ctx.signal);
-        const rows = relations.reduce((sum, relation) => sum + relation.rows.length, 0);
-        if (
-          live.length + relations.length > 16 ||
-          live.reduce((sum, table) => sum + table.rowCount, 0) + rows > 250000
-        )
-          throw capacityExhausted();
+      async (instance, state, live) => {
+        if (live.length + relations.length > MAX_TABLES_PER_CANVAS)
+          throw tableCapacityExhausted(live.length, relations.length);
+        const liveRows = live.reduce((sum, table) => sum + table.rowCount, 0);
+        const incomingRows = relations.reduce((sum, relation) => sum + relation.rows.length, 0);
+        if (liveRows + incomingRows > MAX_ROWS_PER_CANVAS)
+          throw rowCapacityExhausted(live.length, liveRows, incomingRows);
         const suffix = randomBytes(8).toString('hex');
         const created: string[] = [];
         try {
@@ -468,7 +501,12 @@ export class CanvasService {
             });
             ctx.signal.throwIfAborted();
           }
-          const tables = await instance.describe({ signal: ctx.signal });
+          const first = created[0];
+          const table = first
+            ? (await instance.describe({ tableName: first, signal: ctx.signal })).find(
+                (candidate) => candidate.name === first,
+              )
+            : undefined;
           ctx.signal.throwIfAborted();
           for (const [index, relation] of relations.entries()) {
             const name = created[index];
@@ -487,8 +525,6 @@ export class CanvasService {
               ...(output.next_cursor ? { next_cursor: output.next_cursor } : {}),
             });
           }
-          const first = created[0];
-          const table = tables.find((candidate) => candidate.name === first);
           if (!first || !table) throw new Error('Registered partition is absent from canvas.');
           const position = output.selection_partition;
           if (position && position.final_partition !== null)
@@ -531,10 +567,8 @@ export class CanvasService {
     ctx: Context,
   ) {
     const { limit, notices } = resolveInlineLimit(input.limit, ctx);
-    return this.operation(input.canvas_id, ctx, async (instance, state) => {
-      const tables = (await this.reconcile(instance, state, ctx.signal)).filter(
-        (table) => !input.table_name || table.name === input.table_name,
-      );
+    return this.operation(input.canvas_id, ctx, (instance, state, live) => {
+      const tables = live.filter((table) => !input.table_name || table.name === input.table_name);
       const items = tables.map((table) => ({
         table_name: table.name,
         row_count: table.rowCount,
